@@ -53,6 +53,8 @@ struct Claims {
     azp: Option<String>,
     nonce: Option<String>,
     email: Option<String>,
+    name: Option<String>,
+    preferred_username: Option<String>,
     #[serde(rename = "https://api.openai.com/profile")]
     profile: Option<ProfileClaims>,
     #[serde(rename = "https://api.openai.com/auth")]
@@ -68,10 +70,29 @@ struct ProfileClaims {
 struct AuthClaims {
     chatgpt_account_id: Option<String>,
     chatgpt_plan_type: Option<String>,
+    #[serde(default)]
+    organizations: Vec<Organization>,
+}
+
+#[derive(Deserialize)]
+struct Organization {
+    id: Option<String>,
+    title: Option<String>,
 }
 
 fn valid_identifier(value: &str) -> bool {
     !value.is_empty() && value.trim() == value
+}
+
+fn label(value: Option<String>) -> Option<String> {
+    value.and_then(|value| {
+        let value = value.trim();
+        if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+            None
+        } else {
+            Some(value.to_owned())
+        }
+    })
 }
 
 fn validate_claims(claims: Claims, client_id: &str, nonce: Option<&str>, profile: Profile, now: i64) -> Result<Identity> {
@@ -91,19 +112,26 @@ fn validate_claims(claims: Claims, client_id: &str, nonce: Option<&str>, profile
     {
         return Err("Invalid ID token claims".into());
     }
-    let (workspace, plan) = match claims.auth {
-        Some(auth) => (auth.chatgpt_account_id, auth.chatgpt_plan_type),
-        None => (None, None),
+    let (workspace, plan, organizations) = match claims.auth {
+        Some(auth) => (auth.chatgpt_account_id, auth.chatgpt_plan_type, auth.organizations),
+        None => (None, None, Vec::new()),
     };
-    if profile == Profile::Device && !workspace.as_deref().is_some_and(valid_identifier) {
+    if profile.is_codex() && !workspace.as_deref().is_some_and(valid_identifier) {
         return Err("ID token has no selected workspace".into());
     }
+    let workspace_name = workspace.as_deref().and_then(|workspace| {
+        let mut matches = organizations.into_iter().filter(|org| org.id.as_deref() == Some(workspace));
+        let matched = matches.next()?;
+        if matches.next().is_some() { None } else { label(matched.title) }
+    });
     Ok(Identity {
         issuer: claims.iss,
         subject: claims.sub,
         workspace,
-        email: claims.email.or_else(|| claims.profile.and_then(|p| p.email)),
-        plan,
+        email: label(claims.email).or_else(|| claims.profile.and_then(|p| label(p.email))),
+        plan: label(plan),
+        display_name: label(claims.name).or_else(|| label(claims.preferred_username)),
+        workspace_name,
     })
 }
 
@@ -172,7 +200,7 @@ pub(crate) fn same_account(a: &Registration, b: &Registration) -> bool {
         && a.identity.issuer == b.identity.issuer
         && a.identity.subject == b.identity.subject
         && a.client_id == b.client_id
-        && (a.profile != Profile::Device || a.identity.workspace == b.identity.workspace)
+        && (!a.profile.is_codex() || a.identity.workspace == b.identity.workspace)
 }
 
 pub(crate) fn provider_id(reg: &Registration, counter: u32) -> String {
@@ -182,14 +210,14 @@ pub(crate) fn provider_id(reg: &Registration, counter: u32) -> String {
         context.update(value.as_bytes());
     }
     field(&mut context, "rcode-openai-codex-v1");
-    field(&mut context, match reg.profile { Profile::Siwc => "siwc", Profile::Device => "device" });
+    field(&mut context, match reg.profile { Profile::Siwc => "siwc", Profile::Device => "device", Profile::Oauth => "oauth" });
     field(&mut context, &reg.identity.issuer);
     field(&mut context, &reg.identity.subject);
     field(&mut context, match reg.profile {
         Profile::Siwc => &reg.client_id,
-        Profile::Device => reg.identity.workspace.as_deref().unwrap_or(""),
+        Profile::Device | Profile::Oauth => reg.identity.workspace.as_deref().unwrap_or(""),
     });
-    if reg.profile == Profile::Device {
+    if reg.profile.is_codex() {
         field(&mut context, &reg.client_id);
     }
     context.update(&counter.to_be_bytes());
@@ -270,6 +298,66 @@ mod tests {
         let mut c = b.clone();
         c.client_id = "other".into();
         assert!(!same_account(&b, &c));
+    }
+
+    #[test]
+    fn oauth_requires_workspace_and_has_distinct_client_bound_identity() {
+        let identity = validate(claims(), Profile::Oauth).unwrap();
+        let mut missing = claims();
+        missing["https://api.openai.com/auth"]["chatgpt_account_id"] = json!("");
+        assert!(validate(missing, Profile::Oauth).is_err());
+        let oauth = Registration { profile: Profile::Oauth, client_id: "client".into(), identity };
+        let mut other = oauth.clone();
+        assert!(same_account(&oauth, &other));
+        assert_eq!(provider_id(&oauth, 0), provider_id(&other, 0));
+        other.profile = Profile::Device;
+        assert!(!same_account(&oauth, &other));
+        assert_ne!(provider_id(&oauth, 0), provider_id(&other, 0));
+        other = oauth.clone();
+        other.client_id = "another".into();
+        assert!(!same_account(&oauth, &other));
+        assert_ne!(provider_id(&oauth, 0), provider_id(&other, 0));
+        other = oauth.clone();
+        other.identity.workspace = Some("other".into());
+        assert!(!same_account(&oauth, &other));
+        assert_ne!(provider_id(&oauth, 0), provider_id(&other, 0));
+    }
+
+    #[test]
+    fn verified_profile_labels_match_selected_workspace_only() {
+        let mut data = claims();
+        data["name"] = json!("  Alice  ");
+        data["preferred_username"] = json!("fallback");
+        data["https://api.openai.com/auth"]["organizations"] = json!([
+            {"id": "other", "title": "Wrong", "is_default": true},
+            {"id": "workspace", "title": "  Team  "}
+        ]);
+        let identity = validate(data.clone(), Profile::Device).unwrap();
+        assert_eq!(identity.display_name.as_deref(), Some("Alice"));
+        assert_eq!(identity.workspace_name.as_deref(), Some("Team"));
+        data["name"] = json!("bad\nname");
+        data["https://api.openai.com/auth"]["organizations"] = json!([
+            {"id": "workspace", "title": "First"},
+            {"id": "workspace", "title": "Second"}
+        ]);
+        let identity = validate(data.clone(), Profile::Device).unwrap();
+        assert_eq!(identity.display_name.as_deref(), Some("fallback"));
+        assert!(identity.workspace_name.is_none());
+        data["preferred_username"] = json!("x".repeat(257));
+        data["https://api.openai.com/auth"]["organizations"] = json!([{"id": "other", "title": "Wrong", "is_default": true}]);
+        let identity = validate(data, Profile::Device).unwrap();
+        assert!(identity.display_name.is_none());
+        assert!(identity.workspace_name.is_none());
+    }
+
+    #[test]
+    fn legacy_identity_deserializes_without_profile_labels() {
+        let identity: Identity = serde_json::from_value(json!({
+            "issuer": ISSUER, "subject": "user", "workspace": null,
+            "email": null, "plan": null
+        })).unwrap();
+        assert!(identity.display_name.is_none());
+        assert!(identity.workspace_name.is_none());
     }
 
     #[test]

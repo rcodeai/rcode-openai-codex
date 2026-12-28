@@ -295,7 +295,7 @@ mod host_tests {
             registration: Registration {
                 profile: Profile::Siwc,
                 client_id: "fixture-client".into(),
-                identity: Identity { issuer: "fixture-issuer".into(), subject: "fixture-subject".into(), workspace: None, email: None, plan: None },
+                identity: Identity { issuer: "fixture-issuer".into(), subject: "fixture-subject".into(), workspace: None, email: None, plan: None, display_name: None, workspace_name: None },
             },
             tokens: Tokens { access_token: "fixture-token".into(), refresh_token: None, id_token: None, expires_at: i64::MAX },
         }
@@ -379,5 +379,30 @@ mod host_tests {
         assert!(reporter.results.lock().unwrap().is_empty());
         assert_eq!(reporter.cancellations.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(handler.snapshot().status, "Login cancelled.");
+    }
+
+    #[tokio::test]
+    async fn removing_signed_out_account_forgets_it_even_without_config_loader() {
+        let scope = Scope::new_root(Default::default());
+        let credential = fixture();
+        let id = identity::provider_id(&credential.registration, 0);
+        let mut entries = serde_json::Map::new();
+        entries.insert(id.clone(), serde_json::json!({ "registration": credential.registration, "credential": null }));
+        let index = serde_json::json!({ "version": 1, "host_id": "urn:uuid:fixture", "generation": 0, "accounts": entries });
+        let vault: Arc<dyn Vault> = Arc::new(MemoryVault(Mutex::new(Some(serde_json::to_vec(&index).unwrap()))));
+        scope.register_service::<dyn Vault>(vault).unwrap();
+        let extension = OpenaiCodexExtension { overrides: Mutex::new(None) };
+        extension.init(&scope).await.unwrap();
+        let registry = scope.require_service::<ProviderAuthRegistry>().unwrap();
+        let (handler, _) = registry.resolve("codex").unwrap();
+        let listed = handler.list().await.unwrap();
+        assert_eq!(listed.accounts.len(), 1);
+        assert!(!listed.accounts[0].active);
+        assert!(handler.can_remove());
+        let error = handler.remove(id.clone()).await.unwrap_err();
+        assert!(error.contains("Account removed locally"));
+        assert!(handler.snapshot().accounts.is_empty());
+        assert!(handler.list().await.unwrap().accounts.is_empty());
+        assert!(registry.resolve(&id).is_err());
     }
 }

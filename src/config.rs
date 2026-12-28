@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Config {
+    /// Overrides the default public client ID for new device logins.
     pub(crate) device_client_id: Option<String>,
     pub(crate) active_providers: Vec<String>,
 }

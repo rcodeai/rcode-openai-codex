@@ -159,9 +159,9 @@ pub(crate) fn encode(req: &LlmRequest, profile: Profile, scope: &str) -> Result<
     }
     if !pending.is_empty() { return Err("Missing tool results".into()); }
     let mut body = json!({"model":req.model,"input":input,"stream":true,"store":false});
-    if profile == Profile::Device { body["include"] = json!(["reasoning.encrypted_content"]); }
+    if profile.is_codex() { body["include"] = json!(["reasoning.encrypted_content"]); }
     if let Some(instructions) = &req.system_prompt { body["instructions"] = json!(instructions); }
-    else if profile == Profile::Device { body["instructions"] = json!(""); }
+    else if profile.is_codex() { body["instructions"] = json!(""); }
     if let Some(level) = &req.thinking_level {
         body["reasoning"] = if level.as_str() == "none" { json!({"effort":level.as_str()}) } else { json!({"effort":level.as_str(),"summary":"auto"}) };
     }
@@ -240,6 +240,24 @@ mod tests {
         assert_eq!(&body["input"].as_array().unwrap()[1..4], items.as_array().unwrap());
         assert_eq!(body["input"][4]["call_id"], "c2");
         assert_eq!(body["input"][5]["call_id"], "c1");
+        let oauth = encode(&req, Profile::Oauth, "device-account").unwrap();
+        assert_eq!(oauth, body);
+    }
+
+    #[test]
+    fn oauth_uses_codex_tool_and_reasoning_format() {
+        let mut req = request();
+        req.system_prompt = None;
+        req.tools.push(rcode_protocol::ToolDefinition {
+            name: "search".into(), description: "Search".into(), parameters: Vec::new(), raw_json_schema: None,
+        });
+        let oauth = encode(&req, Profile::Oauth, "account").unwrap();
+        let device = encode(&req, Profile::Device, "account").unwrap();
+        assert_eq!(oauth, device);
+        assert_eq!(oauth["instructions"], "");
+        assert_eq!(oauth["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(oauth["tools"][0]["type"], "function");
+        assert_eq!(encode(&req, Profile::Siwc, "account").unwrap()["tools"][0]["type"], "namespace");
     }
 
     #[test]

@@ -288,10 +288,22 @@ impl Accounts {
     }
 
     pub(crate) async fn list(&self) -> Result<Vec<(String, Registration, bool)>> {
+        Ok(self.list_with_status().await?.into_iter()
+            .map(|(id, registration, active, _)| (id, registration, active))
+            .collect())
+    }
+
+    pub(crate) async fn list_with_status(&self) -> Result<Vec<(String, Registration, bool, bool)>> {
         self.run(|this| async move {
-            Ok(this.load().await?.map(|index| index.accounts.into_iter()
-                .map(|(id, entry)| (id, entry.registration, entry.credential.is_some()))
-                .collect()).unwrap_or_default())
+            let index = this.load().await?;
+            let state = this.workers.state.lock().unwrap();
+            Ok(index.map(|index| index.accounts.into_iter()
+                .map(|(id, entry)| {
+                    let pending = entry.pending.is_some()
+                        || state.quarantine.get(&id).is_some_and(|(revision, _)| *revision == entry.revision);
+                    let active = entry.credential.is_some() && !pending;
+                    (id, entry.registration, active, pending)
+                }).collect()).unwrap_or_default())
         }).await
     }
 
@@ -328,14 +340,14 @@ impl Accounts {
             } else {
                 allocate_id(&index, registration)?
             };
-            let revision = index.accounts.get(&id).map_or(Ok(1), |entry| next_revision(entry.revision))?;
+            let revision = next_revision(index.accounts.get(&id).map_or(index.generation, |entry| entry.revision.max(index.generation)))?;
             index.accounts.insert(id.clone(), Entry {
                 registration: credential.registration.clone(),
                 credential: Some(credential),
                 pending: None,
                 revision,
             });
-            index.generation = index.generation.checked_add(1).ok_or_else(|| "Account generation is exhausted".to_string())?;
+            index.generation = revision;
             {
                 let mut gate = gate.lock().unwrap();
                 if !matches!(*gate, CommitGate::Pending) {
@@ -350,28 +362,52 @@ impl Accounts {
     }
 
     pub(crate) async fn logout(&self, id: &str) -> Result<bool> {
+        self.end_account_with(id, false, |client, credential| async move {
+            auth::revoke(&client, &credential).await
+        }).await
+    }
+
+    pub(crate) async fn remove(&self, id: &str) -> Result<bool> {
+        self.end_account_with(id, true, |client, credential| async move {
+            auth::revoke(&client, &credential).await
+        }).await
+    }
+
+    async fn end_account_with<F, Fut>(&self, id: &str, remove: bool, revoke: F) -> Result<bool>
+    where
+        F: Fn(reqwest::Client, Credential) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
         let id = id.to_owned();
         self.run(move |this| async move {
             let mut index = this.load().await?.ok_or_else(|| "Account does not exist".to_string())?;
             let retained = this.workers.state.lock().unwrap().quarantine.get(&id).cloned();
             let entry = index.accounts.get_mut(&id).ok_or_else(|| "Account does not exist".to_string())?;
             let newest = retained.filter(|(revision, _)| *revision == entry.revision).map(|(_, entry)| entry);
-            let credential = newest.and_then(|mut entry| entry.credential.take().or_else(|| entry.pending.take().map(|tokens| Credential {
-                registration: entry.registration.clone(),
-                tokens,
-            }))).or_else(|| entry.credential.take()).or_else(|| entry.pending.take().map(|tokens| Credential {
+            let stored = entry.credential.take().or_else(|| entry.pending.take().map(|tokens| Credential {
                 registration: entry.registration.clone(),
                 tokens,
             }));
-            entry.revision = next_revision(entry.revision)?;
+            let credential = newest.and_then(|mut entry| entry.credential.take().or_else(|| entry.pending.take().map(|tokens| Credential {
+                registration: entry.registration.clone(),
+                tokens,
+            }))).or(stored);
+            let revision = next_revision(entry.revision.max(index.generation))?;
+            entry.revision = revision;
             entry.pending = None;
-            index.generation = index.generation.checked_add(1).ok_or_else(|| "Account generation is exhausted".to_string())?;
+            index.generation = revision;
+            if remove {
+                index.accounts.remove(&id);
+            }
             this.save(&index).await?;
             this.workers.state.lock().unwrap().quarantine.remove(&id);
-            let Some(credential) = credential else { return Ok(false) };
+            let Some(credential) = credential else { return Ok(remove) };
+            if remove && credential.tokens.refresh_token.as_deref().is_none_or(str::is_empty) {
+                return Ok(true);
+            }
             let revoke = async {
                 for attempt in 0..3 {
-                    if auth::revoke(&this.client, &credential).await.is_ok() {
+                    if revoke(this.client.clone(), credential.clone()).await.is_ok() {
                         return true;
                     }
                     if attempt < 2 {
@@ -645,6 +681,8 @@ fn same_entry(a: &Entry, b: &Entry) -> bool {
     same_registration(&a.registration, &b.registration)
         && a.registration.identity.email == b.registration.identity.email
         && a.registration.identity.plan == b.registration.identity.plan
+        && a.registration.identity.display_name == b.registration.identity.display_name
+        && a.registration.identity.workspace_name == b.registration.identity.workspace_name
         && a.revision == b.revision
         && (match (&a.credential, &b.credential) {
             (Some(a), Some(b)) => same_tokens(&a.tokens, &b.tokens) && same_registration(&a.registration, &b.registration),

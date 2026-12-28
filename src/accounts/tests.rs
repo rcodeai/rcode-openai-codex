@@ -79,6 +79,8 @@ fn fixture(subject: &str) -> Credential {
                 workspace: None,
                 email: None,
                 plan: None,
+                display_name: None,
+                workspace_name: None,
             },
         },
         tokens: Tokens {
@@ -272,6 +274,8 @@ async fn pending_rotated_tokens_are_quarantined_in_vault() {
     let entry = &index.accounts[&id];
     assert!(entry.credential.is_none());
     assert_eq!(entry.pending.as_ref().unwrap().refresh_token.as_deref(), Some("rotated-pending"));
+    let listed = accounts.list_with_status().await.unwrap();
+    assert!(!listed[0].2 && listed[0].3);
     std::fs::remove_dir_all(accounts.lock_dir.unwrap()).unwrap();
 }
 
@@ -463,5 +467,180 @@ async fn missing_refresh_token_is_classified_as_reauthorization() {
     let (previous, revision) = accounts.credential_snapshot(&id).await.unwrap();
     let result = accounts.refresh_if_revision(&id, revision, &previous).await;
     assert!(matches!(result, Err(AccountFailure::Reauthorization(_))));
+    std::fs::remove_dir_all(accounts.lock_dir.unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn removing_active_account_revokes_and_fences_prior_writers_and_snapshots() {
+    let accounts = accounts(Arc::new(MemoryVault::default()));
+    let first = fixture("first");
+    let id = accounts.upsert(first.clone(), None).await.unwrap();
+    let other = accounts.upsert(fixture("second"), None).await.unwrap();
+    for _ in 0..3 {
+        accounts.credential_with(&id, true, |_, old| async move { Ok(old) }).await.unwrap();
+    }
+    let (prior, revision) = accounts.credential_snapshot(&id).await.unwrap();
+    let generation = accounts.capture_generation().await.unwrap();
+    let revoked = Arc::new(Mutex::new(Vec::new()));
+    let captured = revoked.clone();
+    assert!(accounts.end_account_with(&id, true, move |_, credential| {
+        let captured = captured.clone();
+        async move {
+            captured.lock().unwrap().push(credential.tokens.refresh_token.clone());
+            Ok(())
+        }
+    }).await.unwrap());
+    assert_eq!(revoked.lock().unwrap().as_slice(), &[Some("fixture-refresh".to_string())]);
+    assert!(accounts.list().await.unwrap().iter().all(|(entry, _, _)| entry != &id));
+    assert!(accounts.list().await.unwrap().iter().any(|(entry, _, active)| entry == &other && *active));
+    assert!(accounts.upsert_fenced(first.clone(), Some(&id), generation, Arc::new(Mutex::new(CommitGate::Pending))).await.is_err());
+    let recreated = accounts.upsert(first, None).await.unwrap();
+    assert_eq!(recreated, id);
+    assert!(!accounts.check_revision(&id, revision, &prior.registration).await.unwrap());
+    std::fs::remove_dir_all(accounts.lock_dir.unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn removing_signed_out_last_account_advances_generation() {
+    let accounts = accounts(Arc::new(MemoryVault::default()));
+    let id = accounts.upsert(fixture("first"), None).await.unwrap();
+    let mut index = accounts.load().await.unwrap().unwrap();
+    index.accounts.get_mut(&id).unwrap().credential = None;
+    accounts.save(&index).await.unwrap();
+    let before = accounts.capture_generation().await.unwrap();
+    let host = accounts.host_id().await.unwrap();
+    assert!(accounts.remove(&id).await.unwrap());
+    assert!(accounts.list_with_status().await.unwrap().is_empty());
+    assert!(accounts.capture_generation().await.unwrap() > before);
+    assert_eq!(accounts.host_id().await.unwrap(), host);
+    assert!(accounts.remove(&id).await.is_err());
+    std::fs::remove_dir_all(accounts.lock_dir.unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn remove_prefers_quarantined_rotation_and_clears_local_state_when_revoke_fails() {
+    let vault = Arc::new(MemoryVault::default());
+    let accounts = accounts(vault.clone());
+    let id = accounts.upsert(fixture("first"), None).await.unwrap();
+    let failing_vault = vault.clone();
+    assert!(accounts.credential_with(&id, true, move |_, mut old| async move {
+        old.tokens.refresh_token = Some("replacement".into());
+        failing_vault.state.lock().unwrap().fail_writes = 1;
+        Ok(old)
+    }).await.is_err());
+    let status = accounts.list_with_status().await.unwrap();
+    assert!(!status[0].2 && status[0].3);
+    let attempted = Arc::new(Mutex::new(Vec::new()));
+    let captured = attempted.clone();
+    assert!(!accounts.end_account_with(&id, true, move |_, credential| {
+        let captured = captured.clone();
+        async move {
+            captured.lock().unwrap().push(credential.tokens.refresh_token.clone());
+            Err("Revocation unavailable".into())
+        }
+    }).await.unwrap());
+    assert!(attempted.lock().unwrap().iter().all(|token| token.as_deref() == Some("replacement")));
+    assert!(!attempted.lock().unwrap().is_empty());
+    assert!(accounts.list_with_status().await.unwrap().is_empty());
+    assert!(accounts.workers.state.lock().unwrap().quarantine.is_empty());
+    std::fs::remove_dir_all(accounts.lock_dir.unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn removal_waits_for_refresh_and_blocks_late_credential_writers() {
+    let accounts = accounts(Arc::new(MemoryVault::default()));
+    let id = accounts.upsert(fixture("first"), None).await.unwrap();
+    let generation = accounts.capture_generation().await.unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let refresh_accounts = accounts.clone();
+    let refresh_id = id.clone();
+    let refresh = tokio::spawn(async move {
+        refresh_accounts.credential_with(&refresh_id, true, |_, mut old| async move {
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+            old.tokens.refresh_token = Some("rotated".into());
+            Ok(old)
+        }).await
+    });
+    entered_rx.await.unwrap();
+    let remove_accounts = accounts.clone();
+    let remove_id = id.clone();
+    let mut removal = tokio::spawn(async move {
+        remove_accounts.end_account_with(&remove_id, true, |_, credential| async move {
+            assert_eq!(credential.tokens.refresh_token.as_deref(), Some("rotated"));
+            Ok(())
+        }).await
+    });
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut removal).await.is_err());
+    release_tx.send(()).unwrap();
+    assert!(refresh.await.unwrap().is_ok());
+    assert!(removal.await.unwrap().unwrap());
+    assert!(accounts.upsert_fenced(fixture("first"), Some(&id), generation, Arc::new(Mutex::new(CommitGate::Pending))).await.is_err());
+    assert!(accounts.list_with_status().await.unwrap().is_empty());
+    std::fs::remove_dir_all(accounts.lock_dir.unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn verified_refresh_updates_profile_metadata_without_changing_identity() {
+    let accounts = accounts(Arc::new(MemoryVault::default()));
+    let id = accounts.upsert(fixture("first"), None).await.unwrap();
+    let updated = accounts.credential_with(&id, true, |_, mut old| async move {
+        old.registration.identity.display_name = Some("New name".into());
+        old.registration.identity.workspace_name = Some("New workspace".into());
+        old.registration.identity.email = Some("new@example.invalid".into());
+        Ok(old)
+    }).await.unwrap();
+    let listed = accounts.list_with_status().await.unwrap();
+    assert_eq!(listed[0].0, id);
+    assert_eq!(listed[0].1.identity.display_name.as_deref(), Some("New name"));
+    assert_eq!(listed[0].1.identity.workspace_name.as_deref(), Some("New workspace"));
+    assert_eq!(updated.registration.identity.email.as_deref(), Some("new@example.invalid"));
+    std::fs::remove_dir_all(accounts.lock_dir.unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn legacy_account_identity_without_profile_labels_remains_readable() {
+    let vault = Arc::new(MemoryVault::default());
+    let accounts = accounts(vault.clone());
+    let id = accounts.upsert(fixture("first"), None).await.unwrap();
+    let index = accounts.load().await.unwrap().unwrap();
+    let mut document = serde_json::to_value(index).unwrap();
+    let entry = &mut document["accounts"][&id];
+    for path in ["/registration/identity", "/credential/registration/identity"] {
+        let object = entry.pointer_mut(path).unwrap().as_object_mut().unwrap();
+        object.remove("display_name");
+        object.remove("workspace_name");
+    }
+    vault.state.lock().unwrap().value = Some(serde_json::to_vec(&document).unwrap());
+    let listed = accounts.list_with_status().await.unwrap();
+    assert_eq!(listed[0].0, id);
+    assert!(listed[0].2 && !listed[0].3);
+    assert!(listed[0].1.identity.display_name.is_none());
+    assert!(listed[0].1.identity.workspace_name.is_none());
+    std::fs::remove_dir_all(accounts.lock_dir.unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn removing_active_account_without_revocable_token_succeeds() {
+    let accounts = accounts(Arc::new(MemoryVault::default()));
+    let mut credential = fixture("first");
+    credential.tokens.refresh_token = None;
+    let id = accounts.upsert(credential, None).await.unwrap();
+    assert!(accounts.remove(&id).await.unwrap());
+    assert!(accounts.list_with_status().await.unwrap().is_empty());
+    std::fs::remove_dir_all(accounts.lock_dir.unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn removal_reads_back_an_uncertain_committed_write() {
+    let vault = Arc::new(MemoryVault::default());
+    let accounts = accounts(vault.clone());
+    let mut credential = fixture("first");
+    credential.tokens.refresh_token = None;
+    let id = accounts.upsert(credential, None).await.unwrap();
+    vault.state.lock().unwrap().unknown_after_commit = true;
+    assert!(accounts.remove(&id).await.unwrap());
+    assert!(accounts.list_with_status().await.unwrap().is_empty());
     std::fs::remove_dir_all(accounts.lock_dir.unwrap()).unwrap();
 }

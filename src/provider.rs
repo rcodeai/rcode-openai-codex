@@ -1,11 +1,12 @@
 use std::collections::VecDeque;
+mod quota;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::{stream, StreamExt};
 use rcode_core::{CoreError, CoreResult, Scope};
-use rcode_protocol::{InvocationFailureFeedback, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, LlmStreamEvent, NativeContinuationCapability, NativeContinuationDialect, ProviderFailure, ProviderModelInfo, PROVIDER_CONTINUATION_KEY};
+use rcode_protocol::{InvocationFailureFeedback, LlmEventStream, LlmProvider, LlmRequest, LlmResponse, LlmStreamEvent, NativeContinuationCapability, NativeContinuationDialect, ProviderFailure, ProviderModelInfo, ProviderRegistry, ProviderUsageService, UsageLimit, PROVIDER_CONTINUATION_KEY};
 use serde_json::Value;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -16,8 +17,47 @@ const SIWC_RESPONSES: &str = "https://api.openai.com/v1/responses";
 const SIWC_MODELS: &str = "https://api.openai.com/v1/models";
 const DEVICE_RESPONSES: &str = "https://chatgpt.com/backend-api/codex/responses";
 const DEVICE_MODELS: &str = "https://chatgpt.com/backend-api/codex/models";
+const DEVICE_USAGE: &str = "https://chatgpt.com/backend-api/wham/usage";
+const MAX_USAGE: usize = 1024 * 1024;
 const MAX_MODELS: usize = 4 * 1024 * 1024;
 const MAX_STREAM: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum Operation<'a> {
+    Inference(&'a LlmRequest),
+    Models,
+    Usage,
+}
+
+fn endpoint(profile: Profile, operation: Operation<'_>) -> Option<&'static str> {
+    match (profile, operation) {
+        (Profile::Siwc, Operation::Inference(_)) => Some(SIWC_RESPONSES),
+        (Profile::Siwc, Operation::Models) => Some(SIWC_MODELS),
+        (Profile::Siwc, Operation::Usage) => None,
+        (Profile::Device | Profile::Oauth, Operation::Inference(_)) => Some(DEVICE_RESPONSES),
+        (Profile::Device | Profile::Oauth, Operation::Models) => Some(DEVICE_MODELS),
+        (Profile::Device | Profile::Oauth, Operation::Usage) => Some(DEVICE_USAGE),
+    }
+}
+
+struct Observation {
+    service: Arc<dyn ProviderUsageService>,
+    epoch: u64,
+}
+
+impl Observation {
+    fn begin(scope: &Scope, id: &str, identity: &str) -> Option<Self> {
+        let service = scope.service::<ProviderRegistry>()?.usage()?;
+        let epoch = service.begin_observation(id, identity)?;
+        Some(Self { service, epoch })
+    }
+
+    fn finish(self, id: &str, identity: &str, active: bool, current: bool, limits: Vec<UsageLimit>, observed_at: std::time::Instant, observed_at_ms: u64) {
+        if active && current && !limits.is_empty() {
+            self.service.observe(id, identity, self.epoch, observed_at_ms, observed_at, limits);
+        }
+    }
+}
 
 pub(crate) struct CodexProvider {
     id: String,
@@ -79,7 +119,7 @@ fn binding(id: &str, registration: &Registration) -> String {
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     for part in [
         "rcode-openai-codex-responses-v1", id,
-        match registration.profile { Profile::Siwc => "siwc", Profile::Device => "device" },
+        match registration.profile { Profile::Siwc => "siwc", Profile::Device => "device", Profile::Oauth => "oauth" },
         &registration.client_id, &registration.identity.issuer, &registration.identity.subject,
     ] {
         hash.update(&(part.len() as u64).to_be_bytes());
@@ -102,28 +142,22 @@ impl CodexProvider {
         Self { id, accounts, client, registration, active, continuation_scope }
     }
 
-    fn builder(&self, credential: &Credential, models: bool, body: Option<&Value>) -> CoreResult<reqwest::RequestBuilder> {
+    fn builder(client: &reqwest::Client, credential: &Credential, operation: Operation<'_>, body: Option<&Value>) -> CoreResult<reqwest::RequestBuilder> {
         let profile = credential.registration.profile;
-        let url = match (profile, models) {
-            (Profile::Siwc, false) => SIWC_RESPONSES,
-            (Profile::Siwc, true) => SIWC_MODELS,
-            (Profile::Device, false) => DEVICE_RESPONSES,
-            (Profile::Device, true) => DEVICE_MODELS,
-        };
-        let mut builder = if models { self.client.get(url) } else { self.client.post(url) };
-        if models { builder = builder.timeout(Duration::from_secs(30)); }
+        let url = endpoint(profile, operation).ok_or_else(|| error("Account quota is unsupported"))?;
+        let mut builder = if matches!(operation, Operation::Inference(_)) { client.post(url) } else { client.get(url).timeout(Duration::from_secs(30)) };
         builder = builder.bearer_auth(&credential.tokens.access_token);
-        if profile == Profile::Device {
+        if profile.is_codex() {
             let workspace = credential.registration.identity.workspace.as_deref().filter(|s| !s.is_empty())
                 .ok_or_else(|| error("Account has no selected workspace"))?;
             builder = builder.header("ChatGPT-Account-Id", workspace).header("originator", "rcode");
-            if models { builder = builder.query(&[("client_version", env!("CARGO_PKG_VERSION"))]); }
+            if matches!(operation, Operation::Models) { builder = builder.query(&[("client_version", env!("CARGO_PKG_VERSION"))]); }
         }
         if let Some(body) = body { builder = builder.header(reqwest::header::ACCEPT, "text/event-stream").json(body); }
         Ok(builder)
     }
 
-    async fn dispatch(&self, scope: &Scope, req: Option<&LlmRequest>) -> CoreResult<reqwest::Response> {
+    async fn dispatch(&self, scope: &Scope, operation: Operation<'_>) -> CoreResult<(reqwest::Response, u64)> {
         let feedback = scope.service::<InvocationFailureFeedback>();
         let cancellation = scope.cancellation();
         if !(self.active)() {
@@ -135,7 +169,7 @@ impl CodexProvider {
             result = self.accounts.credential_snapshot(&self.id) => result.map_err(|e| account_error(&feedback, e))?,
         };
         for attempt in 0..2 {
-            let mut body = if let Some(req) = req {
+            let mut body = if let Operation::Inference(req) = operation {
                 if req.provider != self.id { record(&feedback, ProviderFailure::Other); return Err(error("Provider does not match request")); }
                 if req.temperature.is_some() || req.max_tokens.is_some() {
                     record(&feedback, ProviderFailure::Other);
@@ -157,8 +191,15 @@ impl CodexProvider {
                 record(&feedback, ProviderFailure::Other);
                 return Err(error("Account activation is no longer current"));
             }
-            let builder = self.builder(&credential, req.is_none(), body.take().as_ref())?;
+            let builder = Self::builder(&self.client, &credential, operation, body.take().as_ref())?;
             if let Some(feedback) = &feedback { feedback.record_dispatch_identity(Some(self.continuation_scope.clone())); }
+            let observation = if matches!(operation, Operation::Inference(_)) {
+                Observation::begin(scope, &self.id, &self.continuation_scope)
+            } else { None };
+            if !(self.active)() {
+                record(&feedback, ProviderFailure::Other);
+                return Err(error("Account activation is no longer current"));
+            }
             let send = builder.send();
             let response = tokio::select! {
                 _ = cancellation.cancelled() => { record(&feedback, ProviderFailure::Cancelled); return Err(CoreError::Cancelled); },
@@ -168,6 +209,21 @@ impl CodexProvider {
                     error("OpenAI request failed")
                 })?,
             };
+            if let Some(observation) = observation {
+                let observed_at = std::time::Instant::now();
+                let observed_at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default().as_millis().min(u64::MAX as u128) as u64;
+                let correct_endpoint = endpoint(credential.registration.profile, operation)
+                    .is_some_and(|expected| response.url().as_str() == expected);
+                let limits = if correct_endpoint { quota::headers(response.headers()) } else { Vec::new() };
+                let current = if !limits.is_empty() && (self.active)() {
+                    tokio::select! {
+                        _ = cancellation.cancelled() => false,
+                        result = self.accounts.check_revision(&self.id, revision, &self.registration) => result.unwrap_or(false),
+                    }
+                } else { false };
+                observation.finish(&self.id, &self.continuation_scope, correct_endpoint && (self.active)(), current, limits, observed_at, observed_at_ms);
+            }
             if response.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
                 if !(self.active)() {
                     record(&feedback, ProviderFailure::Other);
@@ -185,7 +241,7 @@ impl CodexProvider {
                 record(&feedback, failure);
                 return Err(error(&format!("OpenAI request returned HTTP {status}")));
             }
-            return Ok(response);
+            return Ok((response, revision));
         }
         Err(error("Account authorization failed"))
     }
@@ -229,12 +285,12 @@ impl LlmProvider for CodexProvider {
         let started = Instant::now();
         let deadline = req.timeout_ms.filter(|ms| *ms > 0).map(|ms| started + Duration::from_millis(ms));
         let feedback = scope.service::<InvocationFailureFeedback>();
-        let response = if let Some(deadline) = deadline {
-            match tokio::time::timeout_at(deadline, self.dispatch(scope, Some(req))).await {
+        let (response, _) = if let Some(deadline) = deadline {
+            match tokio::time::timeout_at(deadline, self.dispatch(scope, Operation::Inference(req))).await {
                 Ok(result) => result?,
                 Err(_) => { record(&feedback, ProviderFailure::Timeout); return Err(timeout_error(req.timeout_ms.unwrap())); }
             }
-        } else { self.dispatch(scope, Some(req)).await? };
+        } else { self.dispatch(scope, Operation::Inference(req)).await? };
         let state = StreamState {
             response, events: Events::new(), pending: VecDeque::new(), request: req.clone(),
             native_scope: self.continuation_scope.clone(), cancellation: scope.cancellation().clone(), feedback,
@@ -290,7 +346,7 @@ impl LlmProvider for CodexProvider {
 
     async fn list_models(&self, scope: &Scope) -> CoreResult<Option<Vec<ProviderModelInfo>>> {
         let feedback = scope.service::<InvocationFailureFeedback>();
-        let mut response = self.dispatch(scope, None).await?;
+        let (mut response, _) = self.dispatch(scope, Operation::Models).await?;
         let profile = if response.url().path().starts_with("/backend-api/") { Profile::Device } else { Profile::Siwc };
         let mut bytes = Vec::new();
         loop {
@@ -304,6 +360,52 @@ impl LlmProvider for CodexProvider {
         }
         let value = serde_json::from_slice(&bytes).map_err(|_| { record(&feedback, ProviderFailure::Other); error("Malformed model list") })?;
         Ok(Some(model_rows(&value, profile).map_err(|e| { record(&feedback, ProviderFailure::Other); e })?))
+    }
+
+    async fn query_usage(&self, scope: &Scope) -> CoreResult<Option<Vec<UsageLimit>>> {
+        if endpoint(self.registration.profile, Operation::Usage).is_none() { return Ok(None); }
+        let workspace = self.registration.identity.workspace.as_deref().filter(|value| !value.is_empty())
+            .ok_or_else(|| error("Account has no selected workspace"))?;
+        let feedback = scope.service::<InvocationFailureFeedback>();
+        let query = async {
+            let (mut response, revision) = self.dispatch(scope, Operation::Usage).await?;
+            let mut bytes = Vec::new();
+            loop {
+                let chunk = tokio::select! {
+                    _ = scope.cancellation().cancelled() => { record(&feedback, ProviderFailure::Cancelled); return Err(CoreError::Cancelled); },
+                    result = response.chunk() => result.map_err(|e| {
+                        record(&feedback, if e.is_timeout() { ProviderFailure::Timeout } else { ProviderFailure::Network });
+                        error("Account usage read failed")
+                    })?,
+                };
+                let Some(chunk) = chunk else { break };
+                if bytes.len().saturating_add(chunk.len()) > MAX_USAGE {
+                    record(&feedback, ProviderFailure::Other);
+                    return Err(error("Account usage response too large"));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let value = serde_json::from_slice(&bytes).map_err(|_| {
+                record(&feedback, ProviderFailure::Other);
+                error("Malformed account usage response")
+            })?;
+            let current = tokio::select! {
+                _ = scope.cancellation().cancelled() => { record(&feedback, ProviderFailure::Cancelled); return Err(CoreError::Cancelled); },
+                result = self.accounts.check_revision(&self.id, revision, &self.registration) => result.map_err(|e| account_error(&feedback, e))?,
+            };
+            if !current || !(self.active)() {
+                record(&feedback, ProviderFailure::Other);
+                return Err(error("Account activation is no longer current"));
+            }
+            quota::parse(&value, workspace).map(Some).map_err(|_| {
+                record(&feedback, ProviderFailure::Other);
+                error("Invalid account usage response")
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(30), query).await.map_err(|_| {
+            record(&feedback, ProviderFailure::Timeout);
+            timeout_error(30_000)
+        })?
     }
 }
 
@@ -329,7 +431,7 @@ mod tests {
         let registration = Registration {
             profile: Profile::Device,
             client_id: "client".into(),
-            identity: Identity { issuer: "issuer".into(), subject: "subject".into(), workspace: Some("workspace".into()), email: None, plan: None },
+            identity: Identity { issuer: "issuer".into(), subject: "subject".into(), workspace: Some("workspace".into()), email: None, plan: None, display_name: None, workspace_name: None },
         };
         assert!(admitted(&|| true, &registration, &registration));
         assert!(!admitted(&|| false, &registration, &registration));
@@ -340,6 +442,86 @@ mod tests {
         replacement = registration.clone();
         replacement.client_id = "other".into();
         assert_ne!(binding("codex-12345678", &registration), binding("codex-12345678", &replacement));
+        replacement = registration.clone();
+        replacement.profile = Profile::Oauth;
+        assert_ne!(binding("codex-12345678", &registration), binding("codex-12345678", &replacement));
+        assert!(!admitted(&|| true, &registration, &replacement));
+    }
+
+    #[test]
+    fn quota_route_is_profile_specific() {
+        assert_eq!(endpoint(Profile::Device, Operation::Usage), Some(DEVICE_USAGE));
+        assert_eq!(endpoint(Profile::Oauth, Operation::Usage), Some(DEVICE_USAGE));
+        assert_eq!(endpoint(Profile::Oauth, Operation::Models), Some(DEVICE_MODELS));
+        assert_eq!(endpoint(Profile::Siwc, Operation::Usage), None);
+    }
+
+    #[test]
+    fn oauth_codex_requests_use_account_headers_and_endpoints() {
+        use crate::{Identity, Tokens};
+        let client = reqwest::Client::new();
+        let credential = Credential {
+            registration: Registration {
+                profile: Profile::Oauth, client_id: "client".into(),
+                identity: Identity { issuer: "issuer".into(), subject: "subject".into(), workspace: Some("workspace".into()), email: None, plan: None, display_name: None, workspace_name: None },
+            },
+            tokens: Tokens { access_token: "fixture".into(), refresh_token: None, id_token: None, expires_at: 100 },
+        };
+        let request: LlmRequest = serde_json::from_value(json!({
+            "provider":"codex-test","model":"model","messages":[],"tools":[],
+            "temperature":null,"max_tokens":null,"timeout_ms":null,"max_retries":null
+        })).unwrap();
+        for (operation, expected) in [
+            (Operation::Inference(&request), DEVICE_RESPONSES),
+            (Operation::Models, DEVICE_MODELS),
+            (Operation::Usage, DEVICE_USAGE),
+        ] {
+            let wire = CodexProvider::builder(&client, &credential, operation, None).unwrap().build().unwrap();
+            assert_eq!(wire.url().as_str().split('?').next().unwrap(), expected);
+            assert_eq!(wire.headers()["originator"], "rcode");
+            assert_eq!(wire.headers()["chatgpt-account-id"], "workspace");
+        }
+        let models = model_rows(&json!({"models":[{"slug":"model"}]}), Profile::Oauth).unwrap();
+        assert_eq!(models[0].id, "model");
+    }
+
+    struct TestUsage {
+        epoch: std::sync::atomic::AtomicU64,
+        accepted: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ProviderUsageService for TestUsage {
+        fn snapshot(&self) -> rcode_protocol::ProviderUsageSnapshot { Default::default() }
+        fn evidence(&self, _: &Arc<dyn LlmProvider>, _: &str, _: &[String]) -> Option<rcode_protocol::UsageEvidence> { None }
+        fn evidence_current(&self, _: &rcode_protocol::UsageEvidence) -> bool { false }
+        fn begin_observation(&self, _: &str, _: &str) -> Option<u64> {
+            Some(self.epoch.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        fn observe(&self, _: &str, _: &str, epoch: u64, _: u64, _: std::time::Instant, _: Vec<UsageLimit>) {
+            if epoch == self.epoch.load(std::sync::atomic::Ordering::SeqCst) {
+                self.accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        async fn query(&self, _: &Scope, _: Option<&str>, _: bool) -> CoreResult<rcode_protocol::ProviderUsageSnapshot> {
+            Ok(Default::default())
+        }
+    }
+
+    #[test]
+    fn observations_reject_stale_activation_revision_and_epoch() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        let service = Arc::new(TestUsage { epoch: AtomicU64::new(2), accepted: AtomicUsize::new(0) });
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-codex-primary-used-percent", "20".parse().unwrap());
+        let limits = quota::headers(&headers);
+        let now = std::time::Instant::now();
+        for (epoch, active, current) in [(2, false, true), (2, true, false), (1, true, true)] {
+            Observation { service: service.clone(), epoch }.finish("id", "identity", active, current, limits.clone(), now, 1);
+        }
+        assert_eq!(service.accepted.load(Ordering::SeqCst), 0);
+        Observation { service: service.clone(), epoch: 2 }.finish("id", "identity", true, true, limits, now, 1);
+        assert_eq!(service.accepted.load(Ordering::SeqCst), 1);
     }
 
 }

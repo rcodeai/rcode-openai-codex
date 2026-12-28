@@ -12,6 +12,7 @@ const SIWC_TOKEN: &str = "https://auth.openai.com/api/accounts/oauth/token";
 const DEVICE_TOKEN: &str = "https://auth.openai.com/oauth/token";
 const RESOURCE: &str = "https://api.openai.com/v1";
 const DYNAMIC: &str = "dynamic_agent_client";
+const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const MAX_BODY: usize = 64 * 1024;
 const LIFETIME: Duration = Duration::from_secs(15 * 60);
 
@@ -23,7 +24,7 @@ pub(crate) struct Challenge {
 }
 
 enum Flow {
-    Browser { listener: TcpListener, redirect: String, state: String, nonce: String, verifier: String, client_id: Option<String> },
+    Browser { profile: Profile, listener: TcpListener, redirect: String, state: String, nonce: String, verifier: String, client_id: Option<String> },
     Device { client_id: String, device_auth_id: String, user_code: String, interval: Duration },
 }
 
@@ -84,36 +85,70 @@ async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         .map_err(|_| "Authorization request failed".to_string())
 }
 
+fn device_client(prior: Option<&Registration>, configured: Option<&str>) -> Result<String> {
+    let client = prior.map(|p| p.client_id.as_str()).or(configured).unwrap_or(CODEX_CLIENT_ID);
+    if client.trim().is_empty() { return Err("Invalid device client ID".into()); }
+    Ok(client.to_owned())
+}
+
+fn authorize_url(profile: Profile, client_id: Option<&str>, host_id: &str, redirect: &str, state: &str, nonce: &str, verifier: &str) -> Result<reqwest::Url> {
+    let endpoint = if profile == Profile::Siwc { "/api/accounts/authorize" } else { "/oauth/authorize" };
+    let mut url = reqwest::Url::parse(&format!("{AUTH}{endpoint}")).map_err(|_| "Invalid authorization endpoint".to_string())?;
+    {
+        let mut q = url.query_pairs_mut();
+        if profile == Profile::Siwc {
+            q.append_pair("client_id", client_id.unwrap_or(DYNAMIC));
+            if client_id.is_none() { q.append_pair("agent_name_hint", "rcode"); }
+            q.append_pair("ext_agent_host_id", host_id)
+                .append_pair("scope", "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct")
+                .append_pair("resource", RESOURCE);
+        } else {
+            q.append_pair("client_id", client_id.unwrap_or(CODEX_CLIENT_ID))
+                .append_pair("scope", "openid profile email offline_access api.connectors.read api.connectors.invoke")
+                .append_pair("id_token_add_organizations", "true")
+                .append_pair("codex_cli_simplified_flow", "true")
+                .append_pair("originator", "rcode");
+        }
+        q.append_pair("response_type", "code").append_pair("redirect_uri", redirect)
+            .append_pair("state", state).append_pair("nonce", nonce)
+            .append_pair("code_challenge_method", "S256").append_pair("code_challenge", &challenge(verifier));
+    }
+    Ok(url)
+}
+
+async fn browser_listener(profile: Profile) -> Result<TcpListener> {
+    if profile == Profile::Siwc {
+        return TcpListener::bind("127.0.0.1:0").await.map_err(|_| "Unable to start authorization callback".to_string());
+    }
+    for port in [1455, 1457] {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await { return Ok(listener); }
+    }
+    Err("Unable to bind an authorized Codex callback port".into())
+}
+
 pub(crate) async fn start(client: &reqwest::Client, profile: Profile, host_id: &str, prior: Option<&Registration>, device_client_id: Option<&str>) -> Result<Challenge> {
     if prior.is_some_and(|p| p.profile != profile) { return Err("Authorization profile mismatch".into()); }
     let deadline = Instant::now() + LIFETIME;
     let prior = prior.cloned();
     match profile {
-        Profile::Siwc => {
-            let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|_| "Unable to start authorization callback".to_string())?;
+        Profile::Siwc | Profile::Oauth => {
+            let listener = browser_listener(profile).await?;
             let port = listener.local_addr().map_err(|_| "Unable to start authorization callback".to_string())?.port();
-            let redirect = format!("http://127.0.0.1:{port}/auth/callback");
+            let host = if profile == Profile::Siwc { "127.0.0.1" } else { "localhost" };
+            let redirect = format!("http://{host}:{port}/auth/callback");
             let state = random()?;
             let nonce = random()?;
             let verifier = random()?;
-            let client_id = prior.as_ref().map(|p| p.client_id.clone());
-            let mut url = reqwest::Url::parse(&format!("{AUTH}/api/accounts/authorize")).map_err(|_| "Invalid authorization endpoint".to_string())?;
-            {
-                let mut q = url.query_pairs_mut();
-                q.append_pair("client_id", client_id.as_deref().unwrap_or(DYNAMIC));
-                if client_id.is_none() { q.append_pair("agent_name_hint", "rcode"); }
-                q.append_pair("ext_agent_host_id", host_id)
-                    .append_pair("response_type", "code").append_pair("redirect_uri", &redirect)
-                    .append_pair("scope", "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct")
-                    .append_pair("resource", RESOURCE).append_pair("state", &state).append_pair("nonce", &nonce)
-                    .append_pair("code_challenge_method", "S256").append_pair("code_challenge", &challenge(&verifier));
-                // Account selection remains private to the authorization page.
-            }
-            Ok(Challenge { instructions: format!("Continue with ChatGPT: {url}"), flow: Flow::Browser { listener, redirect, state, nonce, verifier, client_id }, deadline, prior })
+            let client_id = if profile == Profile::Siwc {
+                prior.as_ref().map(|p| p.client_id.clone())
+            } else {
+                Some(prior.as_ref().map(|p| p.client_id.as_str()).unwrap_or(CODEX_CLIENT_ID).to_owned())
+            };
+            let url = authorize_url(profile, client_id.as_deref(), host_id, &redirect, &state, &nonce, &verifier)?;
+            Ok(Challenge { instructions: format!("Continue with ChatGPT: {url}"), flow: Flow::Browser { profile, listener, redirect, state, nonce, verifier, client_id }, deadline, prior })
         }
         Profile::Device => {
-            let client_id = device_client_id.filter(|s| !s.trim().is_empty()).ok_or_else(|| "Device login requires an authorized device client ID".to_string())?.to_owned();
-            if prior.as_ref().is_some_and(|p| p.client_id != client_id) { return Err("Device client does not match the selected registration".into()); }
+            let client_id = device_client(prior.as_ref(), device_client_id)?;
             let response = send(client.post(format!("{AUTH}/api/accounts/deviceauth/usercode")).json(&serde_json::json!({"client_id": client_id}))).await?;
             if !response.status().is_success() { return Err("Device authorization is unavailable or the client is not supported".into()); }
             let data: DeviceResponse = serde_json::from_slice(&body(response).await?).map_err(|_| "Invalid device authorization response".to_string())?;
@@ -144,8 +179,9 @@ fn callback(target: &str, state: &str, selected: Option<&str>) -> Result<Option<
     Ok(Some(Callback { code, client_id }))
 }
 
-async fn receive(listener: TcpListener, state: &str, selected: Option<&str>) -> Result<Callback> {
-    let authority = format!("127.0.0.1:{}", listener.local_addr().map_err(|_| "Authorization callback failed".to_string())?.port());
+async fn receive(listener: TcpListener, redirect: &str, state: &str, selected: Option<&str>) -> Result<Callback> {
+    let callback_url = reqwest::Url::parse(redirect).map_err(|_| "Invalid authorization callback".to_string())?;
+    let authority = format!("{}:{}", callback_url.host_str().ok_or_else(|| "Invalid authorization callback".to_string())?, callback_url.port().ok_or_else(|| "Invalid authorization callback".to_string())?);
     loop {
         let (mut stream, peer) = listener.accept().await.map_err(|_| "Authorization callback failed".to_string())?;
         if !peer.ip().is_loopback() { continue; }
@@ -182,13 +218,17 @@ async fn receive(listener: TcpListener, state: &str, selected: Option<&str>) -> 
 }
 
 fn token_endpoint(profile: Profile) -> &'static str {
-    match profile { Profile::Siwc => SIWC_TOKEN, Profile::Device => DEVICE_TOKEN }
+    match profile { Profile::Siwc => SIWC_TOKEN, Profile::Device | Profile::Oauth => DEVICE_TOKEN }
+}
+
+fn exchange_request(client: &reqwest::Client, profile: Profile, client_id: &str, code: &str, verifier: &str, redirect: &str) -> reqwest::RequestBuilder {
+    let mut form = vec![("grant_type", "authorization_code"), ("client_id", client_id), ("code", code), ("code_verifier", verifier), ("redirect_uri", redirect)];
+    if profile == Profile::Siwc { form.push(("resource", RESOURCE)); }
+    client.post(token_endpoint(profile)).form(&form)
 }
 
 async fn exchange(client: &reqwest::Client, profile: Profile, client_id: &str, code: &str, verifier: &str, redirect: &str) -> Result<TokenResponse> {
-    let mut form = vec![("grant_type", "authorization_code"), ("client_id", client_id), ("code", code), ("code_verifier", verifier), ("redirect_uri", redirect)];
-    if profile == Profile::Siwc { form.push(("resource", RESOURCE)); }
-    let response = send(client.post(token_endpoint(profile)).form(&form)).await?;
+    let response = send(exchange_request(client, profile, client_id, code, verifier, redirect)).await?;
     if !response.status().is_success() { return Err("Token request was rejected".into()); }
     let data: TokenResponse = serde_json::from_slice(&body(response).await?).map_err(|_| "Invalid token response".to_string())?;
     validate_response(profile, &data, false)?;
@@ -250,10 +290,10 @@ impl Challenge {
         let deadline = self.deadline;
         time::timeout_at(deadline, async move {
             match self.flow {
-                Flow::Browser { listener, redirect, state, nonce, verifier, client_id } => {
-                    let result = receive(listener, &state, client_id.as_deref()).await?;
-                    let data = exchange(client, Profile::Siwc, &result.client_id, &result.code, &verifier, &redirect).await?;
-                    credential(client, Profile::Siwc, result.client_id, data, Some(&nonce), self.prior.as_ref(), None).await
+                Flow::Browser { profile, listener, redirect, state, nonce, verifier, client_id } => {
+                    let result = receive(listener, &redirect, &state, client_id.as_deref()).await?;
+                    let data = exchange(client, profile, &result.client_id, &result.code, &verifier, &redirect).await?;
+                    credential(client, profile, result.client_id, data, Some(&nonce), self.prior.as_ref(), None).await
                 }
                 Flow::Device { client_id, device_auth_id, user_code, interval } => {
                     loop {
@@ -294,7 +334,7 @@ pub(crate) async fn verify_pending(client: &reqwest::Client, registration: &Regi
 fn refresh_request(client: &reqwest::Client, profile: Profile, client_id: &str, token: &str) -> std::result::Result<reqwest::Request, RefreshError> {
     match profile {
         Profile::Siwc => client.post(SIWC_TOKEN).form(&[("grant_type", "refresh_token"), ("client_id", client_id), ("refresh_token", token), ("resource", RESOURCE)]),
-        Profile::Device => client.post(DEVICE_TOKEN).json(&serde_json::json!({"grant_type": "refresh_token", "client_id": client_id, "refresh_token": token})),
+        Profile::Device | Profile::Oauth => client.post(DEVICE_TOKEN).json(&serde_json::json!({"grant_type": "refresh_token", "client_id": client_id, "refresh_token": token})),
     }.build().map_err(|_| RefreshError::Unchanged("Unable to prepare refresh request".into()))
 }
 
@@ -360,7 +400,7 @@ pub(crate) async fn revoke(client: &reqwest::Client, old: &Credential) -> Result
             let endpoint = revocation_endpoint(&discovery)?;
             send(client.post(endpoint).form(&[("token", token), ("token_type_hint", "refresh_token"), ("client_id", old.registration.client_id.as_str())])).await?
         }
-        Profile::Device => send(client.post(format!("{AUTH}/oauth/revoke")).json(&serde_json::json!({"token": token, "token_type_hint": "refresh_token", "client_id": old.registration.client_id}))).await?,
+        Profile::Device | Profile::Oauth => send(client.post(format!("{AUTH}/oauth/revoke")).json(&serde_json::json!({"token": token, "token_type_hint": "refresh_token", "client_id": old.registration.client_id}))).await?,
     };
     if !response.status().is_success() { return Err("Remote revocation was not confirmed".into()); }
     Ok(())
@@ -378,6 +418,46 @@ mod tests {
         assert!(callback("/auth/callback?state=s&error=access_denied", "s", None).is_err());
         assert!(matches!(callback("/callback?state=s&code=c", "s", Some("id")), Ok(None)));
         assert!(callback("/auth/callback?state=s&code=c", "s", None).is_err());
+    }
+
+    #[test]
+    fn oauth_authorization_parameters_and_profile_routing() {
+        let redirect = "http://localhost:1455/auth/callback";
+        let url = authorize_url(Profile::Oauth, Some(CODEX_CLIENT_ID), "host", redirect, "state", "nonce", "verifier").unwrap();
+        assert_eq!(url.path(), "/oauth/authorize");
+        let params: std::collections::HashMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(params.get("client_id").map(String::as_str), Some(CODEX_CLIENT_ID));
+        assert_eq!(params.get("redirect_uri").map(String::as_str), Some(redirect));
+        assert_eq!(params.get("originator").map(String::as_str), Some("rcode"));
+        assert_eq!(params.get("nonce").map(String::as_str), Some("nonce"));
+        assert_eq!(params.get("state").map(String::as_str), Some("state"));
+        assert_eq!(params.get("code_challenge").map(String::as_str), Some(challenge("verifier").as_str()));
+        assert_eq!(params.get("code_challenge_method").map(String::as_str), Some("S256"));
+        assert_eq!(params.get("id_token_add_organizations").map(String::as_str), Some("true"));
+        assert!(params["scope"].split_whitespace().any(|s| s == "api.connectors.invoke"));
+        assert!(!params.contains_key("resource"));
+        let siwc = authorize_url(Profile::Siwc, None, "host", "http://127.0.0.1:1234/auth/callback", "state", "nonce", "verifier").unwrap();
+        assert_eq!(siwc.path(), "/api/accounts/authorize");
+        let params: std::collections::HashMap<_, _> = siwc.query_pairs().into_owned().collect();
+        assert_eq!(params.get("client_id").map(String::as_str), Some(DYNAMIC));
+        assert_eq!(params.get("ext_agent_host_id").map(String::as_str), Some("host"));
+        assert!(!params.contains_key("originator"));
+        assert_eq!(token_endpoint(Profile::Oauth), DEVICE_TOKEN);
+    }
+
+    #[test]
+    fn device_client_selection_preserves_saved_client() {
+        let registration = Registration {
+            profile: Profile::Device,
+            client_id: "saved-client".into(),
+            identity: crate::Identity { issuer: AUTH.into(), subject: "subject".into(), workspace: Some("workspace".into()), email: None, plan: None, display_name: None, workspace_name: None },
+        };
+        assert_eq!(device_client(None, None).unwrap(), CODEX_CLIENT_ID);
+        assert_eq!(device_client(None, Some("configured-client")).unwrap(), "configured-client");
+        assert_eq!(device_client(Some(&registration), Some("changed-client")).unwrap(), "saved-client");
+        assert!(device_client(None, Some(" ")).is_err());
+        assert!(matches!(callback("/auth/callback?state=s&code=c", "s", Some(CODEX_CLIENT_ID)), Ok(Some(_))));
+        assert!(callback("/auth/callback?state=s&code=c&client_id=other", "s", Some(CODEX_CLIENT_ID)).is_err());
     }
     #[test]
     fn pkce_s256_matches_known_vector() {
@@ -407,6 +487,18 @@ mod tests {
         assert_eq!(json["client_id"], "client");
         assert_eq!(json["refresh_token"], "refresh");
         assert!(json.get("resource").is_none());
+        let oauth = match refresh_request(&client, Profile::Oauth, "client", "refresh") { Ok(r) => r, Err(_) => panic!("request") };
+        assert_eq!(oauth.url().as_str(), DEVICE_TOKEN);
+        assert_eq!(oauth.headers()["content-type"], "application/json");
+        let redirect = "http://localhost:1455/auth/callback";
+        let request = exchange_request(&client, Profile::Oauth, CODEX_CLIENT_ID, "code", "verifier", redirect).build().unwrap();
+        assert_eq!(request.url().as_str(), DEVICE_TOKEN);
+        let body = std::str::from_utf8(request.body().unwrap().as_bytes().unwrap()).unwrap();
+        let params: std::collections::HashMap<_, _> = reqwest::Url::parse(&format!("http://localhost/?{body}")).unwrap().query_pairs().into_owned().collect();
+        assert_eq!(params.get("client_id").map(String::as_str), Some(CODEX_CLIENT_ID));
+        assert_eq!(params.get("redirect_uri").map(String::as_str), Some(redirect));
+        assert_eq!(params.get("code_verifier").map(String::as_str), Some("verifier"));
+        assert!(!params.contains_key("resource"));
     }
 
     #[test]
@@ -469,7 +561,8 @@ mod tests {
                 stream.write_all(request.as_bytes()).await.unwrap();
             }
         };
-        let (_, result) = tokio::join!(sender, time::timeout(Duration::from_secs(2), receive(listener, "s", None)));
+        let redirect = format!("http://{address}/auth/callback");
+        let (_, result) = tokio::join!(sender, time::timeout(Duration::from_secs(2), receive(listener, &redirect, "s", None)));
         let callback = match result { Ok(Ok(c)) => c, _ => panic!("valid callback was not received") };
         assert_eq!(callback.client_id, "id");
     }
@@ -478,7 +571,26 @@ mod tests {
     async fn cancelled_callback_releases_listener() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        assert!(time::timeout(Duration::from_millis(1), receive(listener, "state", None)).await.is_err());
+        let redirect = format!("http://{address}/auth/callback");
+        assert!(time::timeout(Duration::from_millis(1), receive(listener, &redirect, "state", None)).await.is_err());
         assert!(TcpListener::bind(address).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn oauth_callback_requires_exact_localhost_authority() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let authority = format!("localhost:{}", address.port());
+        let redirect = format!("http://{authority}/auth/callback");
+        let sender = async {
+            for (host, state) in [(address.to_string(), "s"), (authority.clone(), "wrong"), (authority.clone(), "s")] {
+                let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                let request = format!("GET /auth/callback?state={state}&code=c HTTP/1.1\r\nHost: {host}\r\n\r\n");
+                stream.write_all(request.as_bytes()).await.unwrap();
+            }
+        };
+        let (_, result) = tokio::join!(sender, time::timeout(Duration::from_secs(2), receive(listener, &redirect, "s", Some(CODEX_CLIENT_ID))));
+        let callback = match result { Ok(Ok(c)) => c, _ => panic!("valid callback was not received") };
+        assert_eq!(callback.client_id, CODEX_CLIENT_ID);
     }
 }
