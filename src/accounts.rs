@@ -384,6 +384,7 @@ impl Accounts {
         }).await
     }
 
+    #[cfg(test)]
     pub(crate) async fn credential(&self, id: &str, force_refresh: bool) -> Result<Credential> {
         self.credential_with(id, force_refresh, |client, old| async move {
             auth::refresh(&client, &old).await
@@ -449,6 +450,7 @@ impl Accounts {
         if failed { Err("Some accounts require recovery or reauthorization".to_string()) } else { Ok(()) }
     }
 
+    #[cfg(test)]
     async fn credential_with<F, Fut>(&self, id: &str, force_refresh: bool, refresh: F) -> Result<Credential>
     where
         F: FnOnce(reqwest::Client, Credential) -> Fut + Send + 'static,
@@ -459,6 +461,7 @@ impl Accounts {
         }).await
     }
 
+    #[cfg(test)]
     async fn credential_with_verifier<F, Fut, V, Verification>(&self, id: &str, force_refresh: bool, refresh: F, verify: V) -> Result<Credential>
     where
         F: FnOnce(reqwest::Client, Credential) -> Fut + Send + 'static,
