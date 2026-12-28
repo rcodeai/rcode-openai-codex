@@ -19,7 +19,7 @@ Provide a loadable, local user extension based on the starter template (`UEXT-IN
 
 ## Dependencies and configuration
 
-Use the existing workspace dependencies of the starter template only. This local crate is discovered by `cargo rcode-preset` under `BLD-INV-05`. It stays outside the user-extension version-control allowlist.
+Use the starter dependency set with explicit versions in an independent Cargo workspace and lockfile (`UEXT-INV-01`). This local crate is discovered by `cargo rcode-preset` under `BLD-INV-05`. It stays outside the user-extension version-control allowlist.
 
 ## Acceptance / Verification
 
