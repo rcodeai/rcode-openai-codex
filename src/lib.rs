@@ -1,680 +1,383 @@
 #![forbid(unsafe_code)]
 
-use async_trait::async_trait;
-use rcode_core::{
-    BoxFuture, CheckpointParticipation, ConfigDiagnostic, ConfigSnapshot,
-    ConfigValidationPayload, CoreError, CoreResult, Extension, HookOutcome, Scope,
-    HOOK_CONFIG_VALIDATE,
-};
-use rcode_protocol::{
-    hooks, ParamType, ParameterSpec, Tool, ToolDefinition, ToolRegistry, TurnInputHookPayload,
-    WorkspacePolicy,
-};
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
-use std::sync::Arc;
+mod accounts;
+mod auth;
+mod adapter;
+mod config;
+mod events;
+mod provider;
+mod request;
+mod identity;
+mod types;
 
-/// Configuration section owned by this extension.
+pub(crate) use types::*;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use async_trait::async_trait;
+use rcode_core::{CheckpointParticipation, ConfigPath, ConfigStore, CoreError, CoreResult, Extension, QuiescePhase, Scope, SourceContext};
+use rcode_protocol::{LlmProvider, ProviderDeclaration, ProviderOwner, ProviderRegistry};
+use rcode_config_contract::ConfigOverrides;
+use rcode_provider_auth_contract::{Family, ProviderAuthRegistry};
+use rcode_vault_contract::Vault;
+
 pub const NAMESPACE: &str = "openai_codex";
 
-/// Visible tool registered by this extension.
-pub const ECHO_NOTE_TOOL: &str = "openai_codex_echo_note";
-
-const EXTENSION_NAME: &str = "openai_codex";
-const EMPTY_TURN_REPLY: &str = "A non-empty turn input is required.";
-
-/// Hot-reloadable settings for the OpenAI Codex extension.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct OpenaiCodexConfig {
-    /// Prefix emitted before every echoed note; limited to 64 characters and no line breaks.
-    pub echo_prefix: String,
-    /// Maximum number of Unicode scalar values accepted in a note.
-    pub max_note_chars: usize,
-    /// Whether blank `session.before_turn` input is rejected.
-    pub block_empty_turns: bool,
+pub(crate) fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
 }
 
-impl Default for OpenaiCodexConfig {
-    fn default() -> Self {
-        Self {
-            echo_prefix: "[echo] ".to_string(),
-            max_note_chars: 500,
-            block_empty_turns: true,
-        }
-    }
+pub(crate) fn http() -> Result<reqwest::Client> {
+    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(30))
+        .build().map_err(|_| "Unable to initialize the HTTP client.".to_string())
 }
 
-impl OpenaiCodexConfig {
-    fn validate_diagnostic(&self) -> Result<(), ConfigDiagnostic> {
-        if self.max_note_chars == 0 {
-            return Err(ConfigDiagnostic::new(
-                NAMESPACE,
-                "max_note_chars",
-                "range",
-                "set max_note_chars to 1 or greater",
-            ));
-        }
-        if self.echo_prefix.chars().count() > 64 {
-            return Err(ConfigDiagnostic::new(
-                NAMESPACE,
-                "echo_prefix",
-                "range",
-                "use an echo_prefix of at most 64 characters",
-            ));
-        }
-        if self.echo_prefix.contains('\n') || self.echo_prefix.contains('\r') {
-            return Err(ConfigDiagnostic::new(
-                NAMESPACE,
-                "echo_prefix",
-                "invalid_value",
-                "remove line breaks from echo_prefix",
-            ));
-        }
-        Ok(())
-    }
+fn inference_http() -> Result<reqwest::Client> {
+    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .build().map_err(|_| "Unable to initialize the inference HTTP client.".to_string())
 }
 
-fn section_type_diagnostic() -> ConfigDiagnostic {
-    ConfigDiagnostic::new(
-        NAMESPACE,
-        "",
-        "invalid_type",
-        "configure the openai_codex section as a table",
-    )
+struct Activation {
+    registration: Registration,
+    provider: Arc<dyn LlmProvider>,
+    marker: Arc<()>,
+    generation: u64,
 }
 
-fn unknown_field_diagnostic() -> ConfigDiagnostic {
-    ConfigDiagnostic::new(
-        NAMESPACE,
-        "",
-        "unknown_field",
-        "remove unknown keys from the openai_codex section",
-    )
+pub(crate) struct State {
+    pub(crate) client: reqwest::Client,
+    inference_client: reqwest::Client,
+    pub(crate) accounts: Option<Arc<accounts::Accounts>>,
+    pub(crate) owner: ProviderOwner,
+    pub(crate) login: Mutex<adapter::LoginState>,
+    pub(crate) overrides: Option<ConfigOverrides>,
+    pub(crate) reconcile_lock: tokio::sync::Mutex<()>,
+    pub(crate) snapshot: Mutex<Family>,
+    pub(crate) snapshot_refresh: tokio::sync::Mutex<()>,
+    registration_error: Mutex<Option<String>>,
+    store: ConfigStore,
+    registry: Arc<ProviderRegistry>,
+    providers: Mutex<std::collections::HashMap<String, Activation>>,
+    activation_wake: Arc<tokio::sync::Notify>,
+    activation_stop: tokio_util::sync::CancellationToken,
+    activation_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-fn field_type_diagnostic(field: &'static str, guidance: &'static str) -> ConfigDiagnostic {
-    ConfigDiagnostic::new(NAMESPACE, field, "invalid_type", guidance)
-}
-
-fn read_config_diagnostic(
-    snapshot: &ConfigSnapshot,
-) -> Result<OpenaiCodexConfig, ConfigDiagnostic> {
-    let Some(section) = snapshot.raw_section(NAMESPACE) else {
-        return Ok(OpenaiCodexConfig::default());
-    };
-    let object = section.as_object().ok_or_else(section_type_diagnostic)?;
-    if object
-        .keys()
-        .any(|key| !matches!(key.as_str(), "echo_prefix" | "max_note_chars" | "block_empty_turns"))
-    {
-        return Err(unknown_field_diagnostic());
-    }
-    if let Some(value) = object.get("echo_prefix") {
-        serde_json::from_value::<String>(value.clone())
-            .map_err(|_| field_type_diagnostic("echo_prefix", "use a string"))?;
-    }
-    if let Some(value) = object.get("max_note_chars") {
-        serde_json::from_value::<usize>(value.clone())
-            .map_err(|_| field_type_diagnostic("max_note_chars", "use a non-negative integer"))?;
-    }
-    if let Some(value) = object.get("block_empty_turns") {
-        serde_json::from_value::<bool>(value.clone())
-            .map_err(|_| field_type_diagnostic("block_empty_turns", "use true or false"))?;
-    }
-    let config = snapshot
-        .section::<OpenaiCodexConfig>(NAMESPACE)
-        .map_err(|_| {
-            ConfigDiagnostic::new(
-                NAMESPACE,
-                "",
-                "invalid_section",
-                "use only openai_codex fields with valid value types",
-            )
-        })?
-        .unwrap_or_default();
-    config.validate_diagnostic()?;
-    Ok(config)
-}
-
-fn read_config(snapshot: &ConfigSnapshot) -> CoreResult<OpenaiCodexConfig> {
-    read_config_diagnostic(snapshot)
-        .map_err(|diagnostic| CoreError::Config(diagnostic.to_string()))
-}
-
-fn validate_candidate<'a>(
-    _scope: &'a Scope,
-    payload: &'a mut ConfigValidationPayload,
-) -> BoxFuture<'a, CoreResult<HookOutcome>> {
-    Box::pin(async move {
-        match read_config_diagnostic(&payload.candidate) {
-            Ok(_) => Ok(HookOutcome::Continue),
-            Err(diagnostic) => {
-                payload.rejection_reason = Some(diagnostic);
-                Ok(HookOutcome::ShortCircuit)
-            }
-        }
-    })
-}
-
-fn before_turn<'a>(
-    scope: &'a Scope,
-    payload: &'a mut TurnInputHookPayload,
-) -> BoxFuture<'a, CoreResult<HookOutcome>> {
-    Box::pin(async move {
-        let config = read_config(&scope.config())?;
-        if config.block_empty_turns && payload.input.trim().is_empty() {
-            payload.short_circuit_reply = Some(EMPTY_TURN_REPLY.to_string());
-            return Ok(HookOutcome::ShortCircuit);
-        }
-        Ok(HookOutcome::Continue)
-    })
-}
-
-/// Factory discovered by `rcode-build` from `[package.metadata.rcode]`.
 pub fn create_extension() -> CoreResult<Arc<dyn Extension>> {
-    Ok(Arc::new(OpenaiCodexExtension))
+    Ok(Arc::new(OpenaiCodexExtension { overrides: Mutex::new(None) }))
 }
 
-/// Demonstrates a stateless extension with hot-reloadable configuration and one tool.
-pub struct OpenaiCodexExtension;
+pub struct OpenaiCodexExtension { overrides: Mutex<Option<ConfigOverrides>> }
 
 #[async_trait]
 impl Extension for OpenaiCodexExtension {
-    fn name(&self) -> &str {
-        EXTENSION_NAME
-    }
+    fn name(&self) -> &str { NAMESPACE }
+    fn after(&self) -> &[&str] { &["config_loader", "vault"] }
+    fn checkpoint_participation(&self) -> CheckpointParticipation { CheckpointParticipation::Stateless }
 
-    fn depends_on(&self) -> &[&str] {
-        &[]
-    }
-
-    fn after(&self) -> &[&str] {
-        &["config_loader", "tool_runtime"]
-    }
-
-    fn checkpoint_participation(&self) -> CheckpointParticipation {
-        CheckpointParticipation::Stateless
+    async fn prepare_sources(&self, ctx: &mut SourceContext<'_>) -> CoreResult<()> {
+        *self.overrides.lock().unwrap_or_else(|e| e.into_inner()) = Some(ConfigOverrides::for_source(ctx)?);
+        Ok(())
     }
 
     async fn init(&self, scope: &Scope) -> CoreResult<()> {
-        read_config(&scope.config())?;
-        scope
-            .hooks()
-            .register(&HOOK_CONFIG_VALIDATE, 0, validate_candidate)?;
-        scope
-            .hooks()
-            .register(&hooks::SESSION_BEFORE_TURN, 0, before_turn)?;
+        config::register(scope)?;
+        let registry = scope.get_or_init_service(|| Arc::new(ProviderRegistry::new(scope)));
+        let owner = registry.claim_owner(NAMESPACE, ProviderDeclaration::physical(|snapshot| {
+            Ok(config::parse(snapshot)?.active_providers.into_iter().map(|id| (id.clone(), id)).collect())
+        }))?;
+        let client = http().map_err(CoreError::Config)?;
+        let inference_client = inference_http().map_err(CoreError::Config)?;
+        let accounts = scope.service::<dyn Vault>().map(|vault| Arc::new(accounts::Accounts::new(vault, client.clone())));
+        let overrides = self.overrides.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let activation_wake = Arc::new(tokio::sync::Notify::new());
+        let wake = activation_wake.clone();
+        scope.config_store().register_observer("openai_codex.activation", move |_, _| wake.notify_one())?;
+        if let Some(accounts) = &accounts {
+            let wake = activation_wake.clone();
+            accounts.set_mutation_notifier(Arc::new(move || wake.notify_one()));
+        }
+        let mut snapshot = adapter::initial_snapshot();
+        if accounts.is_none() { snapshot.status = "Codex accounts are unavailable: enable the Vault service.".into(); }
+        let state = Arc::new(State { client, inference_client, accounts, owner, login: Mutex::new(adapter::LoginState::default()), overrides, reconcile_lock: tokio::sync::Mutex::new(()), snapshot: Mutex::new(snapshot), snapshot_refresh: tokio::sync::Mutex::new(()), registration_error: Mutex::new(None), store: scope.config_store().clone(), registry, providers: Mutex::new(std::collections::HashMap::new()), activation_wake, activation_stop: tokio_util::sync::CancellationToken::new(), activation_task: tokio::sync::Mutex::new(None) });
+        let auth_registry = scope.get_or_init_service(|| Arc::new(ProviderAuthRegistry::default()));
+        auth_registry.register(Arc::new(adapter::CodexAuth(state.clone()))).map_err(CoreError::Config)?;
+        scope.register_service(state)?;
         Ok(())
     }
 
     async fn post_init(&self, scope: &Scope) -> CoreResult<()> {
-        let registry = scope.get_or_init_service::<ToolRegistry, _>(|| {
-            Arc::new(ToolRegistry::new())
-        });
-        if !registry.is_registered(ECHO_NOTE_TOOL) {
-            registry.register(Arc::new(EchoNoteTool))?;
-        }
-        Ok(())
-    }
-
-    async fn run(&self, scope: Scope) -> CoreResult<()> {
-        scope.cancellation().cancelled().await;
-        Ok(())
-    }
-}
-
-/// A no-I/O tool that echoes one bounded note.
-pub struct EchoNoteTool;
-
-#[async_trait]
-impl Tool for EchoNoteTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: ECHO_NOTE_TOOL.to_string(),
-            description: "Echo a short note with the configured prefix.".to_string(),
-            parameters: vec![
-                ParameterSpec {
-                    name: "note".to_string(),
-                    description: "Text to echo.".to_string(),
-                    param_type: ParamType::String,
-                    required: true,
-                    default: None,
-                },
-                ParameterSpec {
-                    name: "uppercase".to_string(),
-                    description: "Whether to uppercase the echoed note.".to_string(),
-                    param_type: ParamType::Boolean,
-                    required: false,
-                    default: Some(Value::Bool(false)),
-                },
-            ],
-            raw_json_schema: None,
-        }
-    }
-
-    async fn execute(
-        &self,
-        scope: &Scope,
-        workspace_policy: &WorkspacePolicy,
-        mut args: Map<String, Value>,
-    ) -> CoreResult<String> {
-        let config = read_config(&scope.config())?;
-        let note = match args.remove("note") {
-            Some(Value::String(note)) => note,
-            _ => return Err(tool_error("note must be a string")),
-        };
-        if note.chars().count() > config.max_note_chars {
-            return Err(tool_error("note exceeds configured maximum length"));
-        }
-        let uppercase = match args.remove("uppercase") {
-            None => false,
-            Some(Value::Bool(uppercase)) => uppercase,
-            _ => return Err(tool_error("uppercase must be a boolean")),
-        };
-
-        let mut output = String::with_capacity(config.echo_prefix.len().saturating_add(note.len()));
-        output.push_str(&config.echo_prefix);
-        if uppercase {
-            for character in note.chars() {
-                output.extend(character.to_uppercase());
+        if let Some(registry) = scope.service::<ProviderRegistry>() { registry.publish_initial()?; }
+        if let Some(state) = scope.service::<State>() {
+            let weak = Arc::downgrade(&state);
+            let wake = state.activation_wake.clone();
+            let stop = state.activation_stop.clone();
+            *state.activation_task.lock().await = Some(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        _ = wake.notified() => {
+                            let Some(state) = weak.upgrade() else { break };
+                            if let Err(error) = state.refresh_accounts().await {
+                                *state.registration_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                            }
+                            if let Err(error) = state.reconcile_current().await {
+                                *state.registration_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                            }
+                        }
+                    }
+                }
+            }));
+            if let Err(error) = state.refresh_accounts().await {
+                *state.registration_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.clone());
+                state.snapshot.lock().unwrap_or_else(|e| e.into_inner()).status = error;
             }
-        } else {
-            output.push_str(&note);
+            if let Err(error) = state.reconcile().await {
+                *state.registration_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+            }
         }
-        Ok(truncate_utf8(output, workspace_policy.max_output_bytes))
+        Ok(())
+    }
+
+    async fn quiesce(&self, scope: &Scope, phase: QuiescePhase) -> CoreResult<()> {
+        if let Some(state) = scope.service::<State>() {
+            match phase {
+                QuiescePhase::StopIngress => {
+                    adapter::stop(&state);
+                    state.activation_stop.cancel();
+                    state.invalidate_all();
+                    if let Some(accounts) = &state.accounts { accounts.seal(); }
+                }
+                QuiescePhase::DrainProducers => {
+                    adapter::drain(&state).await;
+                    if let Some(task) = state.activation_task.lock().await.take() { let _ = task.await; }
+                    if let Some(accounts) = &state.accounts { accounts.drain().await; }
+                }
+                QuiescePhase::DrainObservers => (),
+            }
+        }
+        Ok(())
+    }
+
+    async fn shutdown(&self, scope: &Scope) -> CoreResult<()> {
+        if let Some(state) = scope.service::<State>() {
+            adapter::stop(&state);
+            state.activation_stop.cancel();
+            state.invalidate_all();
+            if let Some(accounts) = &state.accounts { accounts.seal(); }
+            adapter::drain(&state).await;
+            if let Some(task) = state.activation_task.lock().await.take() { let _ = task.await; }
+            if let Some(accounts) = &state.accounts { accounts.drain().await; }
+        }
+        Ok(())
     }
 }
 
-fn tool_error(message: &str) -> CoreError {
-    CoreError::External {
-        extension: EXTENSION_NAME.to_string(),
-        message: message.to_string(),
-    }
-}
+impl State {
+    pub(crate) fn registration_error(&self) -> Option<String> { self.registration_error.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
-fn truncate_utf8(mut output: String, max_output_bytes: usize) -> String {
-    if output.len() > max_output_bytes {
-        let mut end = max_output_bytes;
-        while !output.is_char_boundary(end) {
-            end -= 1;
-        }
-        output.truncate(end);
+    pub(crate) async fn reconcile(self: &Arc<Self>) -> Result<()> {
+        let recovery = match &self.accounts {
+            Some(accounts) => accounts.recover_pending().await,
+            None => Err("Codex accounts are unavailable: enable the Vault service.".into()),
+        };
+        let refresh = self.refresh_accounts().await;
+        let publication = self.reconcile_current().await;
+        let result = publication.and(refresh).and(recovery);
+        *self.registration_error.lock().unwrap_or_else(|e| e.into_inner()) = result.as_ref().err().cloned();
+        result
     }
-    output
+
+    async fn reconcile_current(self: &Arc<Self>) -> Result<()> {
+        let result = async {
+            let _guard = self.reconcile_lock.lock().await;
+            let accounts = self.accounts.as_ref().ok_or_else(|| "Codex accounts are unavailable: enable the Vault service.".to_string())?;
+            let overrides = self.overrides.as_ref().ok_or_else(|| "Codex registration is unavailable: enable the config_loader service.".to_string())?;
+            let ids: Vec<String> = accounts.list().await?.into_iter().filter_map(|(id, _, active)| active.then_some(id)).collect();
+            let path = ConfigPath::new([NAMESPACE, "active_providers"]).map_err(|_| "Codex configuration is unavailable.".to_string())?;
+            overrides.set(path, serde_json::json!(ids)).await.map_err(|_| "Codex registration could not be reconciled; check config_loader and provider ownership.".to_string())?;
+            self.activate().await
+        }.await;
+        result
+    }
+
+    async fn activate(self: &Arc<Self>) -> Result<()> {
+        let accounts = self.accounts.as_ref().ok_or_else(|| "Codex accounts are unavailable: enable the Vault service.".to_string())?;
+        let snapshot = self.store.current();
+        let generation = snapshot.version();
+        let declared = config::parse(&snapshot).map_err(|_| "Codex configuration is invalid.".to_string())?.active_providers;
+        let active: std::collections::HashMap<_, _> = accounts.list().await?.into_iter().filter_map(|(id, registration, active)| active.then_some((id, registration))).collect();
+        let providers: Vec<Arc<dyn LlmProvider>> = {
+            let mut cache = self.providers.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|id, activation| activation.generation == generation && declared.contains(id) && active.get(id).is_some_and(|registration| identity::same_account(&activation.registration, registration)));
+            declared.into_iter().filter_map(|id| {
+                let registration = active.get(&id)?.clone();
+                let activation = cache.entry(id.clone()).or_insert_with(|| {
+                    let marker = Arc::new(());
+                    let weak_marker = Arc::downgrade(&marker);
+                    let weak_state = Arc::downgrade(self);
+                    let guard_id = id.clone();
+                    let guard = Arc::new(move || weak_state.upgrade().is_some_and(|state| state.is_active(&guard_id, &weak_marker)));
+                    let provider: Arc<dyn LlmProvider> = Arc::new(provider::CodexProvider::new(id, accounts.clone(), self.inference_client.clone(), registration.clone(), guard));
+                    Activation { registration, provider, marker, generation }
+                });
+                Some(activation.provider.clone())
+            }).collect()
+        };
+        if self.registry.generation() != generation {
+            return Err("Codex registration changed during activation; reconcile again.".into());
+        }
+        self.owner.replace_all(generation, providers).map_err(|_| "Codex registration changed during activation; reconcile again.".to_string())
+    }
+
+    fn is_active(&self, id: &str, marker: &std::sync::Weak<()>) -> bool {
+        if self.activation_stop.is_cancelled() { return false; }
+        let cache = self.providers.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = cache.get(id) else { return false };
+        if !std::sync::Weak::ptr_eq(marker, &Arc::downgrade(&entry.marker)) { return false; }
+        self.registry.with_generation_provider(entry.generation, id, &entry.provider, || ()).is_some()
+    }
+
+    pub(crate) fn invalidate(&self, id: &str) {
+        self.providers.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    }
+
+    fn invalidate_all(&self) {
+        self.providers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        create_extension, OpenaiCodexExtension, EMPTY_TURN_REPLY, ECHO_NOTE_TOOL, NAMESPACE,
-    };
-    use rcode_core::{
-        CheckpointBackend, CheckpointParticipation, ConfigDocument, ConfigReloadStatus,
-        ConfigValidationPayload, CoreError, EngineBuilder, Extension, HookOutcome,
-        InMemoryCheckpointBackend, Scope, HOOK_CONFIG_VALIDATE,
-    };
-    use rcode_protocol::{
-        hooks, FilePolicy, SessionId, ShellPolicy, ToolRegistry, TurnId, TurnInputHookPayload,
-        WorkspacePolicy,
-    };
-    use serde_json::{json, Map, Value};
-    use std::path::PathBuf;
-    use std::sync::Arc;
+mod host_tests {
+    use super::*;
+    use rcode_vault_contract::{VaultFuture, VaultKey, VaultValue};
+    use rcode_provider_auth_contract::AuthReporter;
 
-    fn config_document(section: Value) -> ConfigDocument {
-        let mut document = ConfigDocument::new();
-        document.insert(NAMESPACE.to_string(), section);
-        document
+    #[derive(Default)]
+    struct Reporter {
+        challenges: Mutex<Vec<String>>,
+        results: Mutex<Vec<Result<String>>>,
+        cancellations: std::sync::atomic::AtomicUsize,
+    }
+    impl AuthReporter for Reporter {
+        fn challenge(&self, instructions: String) { self.challenges.lock().unwrap().push(instructions); }
+        fn finished(&self, result: Result<String>) { self.results.lock().unwrap().push(result); }
+        fn cancelled(&self) { self.cancellations.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
     }
 
-    fn workspace_policy(max_output_bytes: usize) -> WorkspacePolicy {
-        WorkspacePolicy {
-            ancestor_roots: Arc::from(Vec::<PathBuf>::new()),
-            workspace_root: PathBuf::new(),
-            base_directory: None,
-            default_timeout_ms: 1_000,
-            max_output_bytes,
-            shell: ShellPolicy::default(),
-            files: FilePolicy::default(),
+    #[derive(Default)]
+    struct MemoryVault(Mutex<Option<Vec<u8>>>);
+
+    impl Vault for MemoryVault {
+        fn get<'a>(&'a self, _: &'a VaultKey) -> VaultFuture<'a, Option<VaultValue>> {
+            Box::pin(async move {
+                self.0.lock().unwrap().as_ref().map(|value| VaultValue::new(value.clone())).transpose()
+            })
+        }
+        fn put<'a>(&'a self, _: &'a VaultKey, value: VaultValue) -> VaultFuture<'a, ()> {
+            Box::pin(async move { *self.0.lock().unwrap() = Some(value.expose().to_vec()); Ok(()) })
+        }
+        fn delete<'a>(&'a self, _: &'a VaultKey) -> VaultFuture<'a, bool> {
+            Box::pin(async move { Ok(self.0.lock().unwrap().take().is_some()) })
+        }
+        fn get_or_create<'a>(&'a self, _: &'a VaultKey, value: VaultValue) -> VaultFuture<'a, VaultValue> {
+            Box::pin(async move {
+                let mut stored = self.0.lock().unwrap();
+                if let Some(bytes) = stored.as_ref() { VaultValue::new(bytes.clone()) }
+                else { *stored = Some(value.expose().to_vec()); Ok(value) }
+            })
         }
     }
 
-    fn tool_args(note: &str, uppercase: bool) -> Map<String, Value> {
-        Map::from_iter([
-            ("note".to_string(), Value::String(note.to_string())),
-            ("uppercase".to_string(), Value::Bool(uppercase)),
-        ])
-    }
-
-    fn turn_payload(input: &str) -> TurnInputHookPayload {
-        TurnInputHookPayload {
-            session_id: SessionId::new("session-test"),
-            turn_id: TurnId::new("turn-test"),
-            input: input.to_string(),
-            short_circuit_reply: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn factory_and_post_init_register_the_stateless_extension_and_visible_tool() {
-        let extension = create_extension().unwrap();
-        assert_eq!(extension.name(), "openai_codex");
-        assert!(extension.depends_on().is_empty());
-        assert_eq!(extension.after(), &["config_loader", "tool_runtime"]);
-        assert!(matches!(
-            extension.checkpoint_participation(),
-            CheckpointParticipation::Stateless
-        ));
-
-        let scope = Scope::new_root(ConfigDocument::new());
-        extension.init(&scope).await.unwrap();
-        extension.post_init(&scope).await.unwrap();
-        let registry = scope.service::<ToolRegistry>().unwrap();
-        assert_eq!(ECHO_NOTE_TOOL, "openai_codex_echo_note");
-        assert!(registry.get(ECHO_NOTE_TOOL).is_some());
-        assert!(registry.definitions(None).iter().any(|definition| {
-            definition.name == ECHO_NOTE_TOOL
-        }));
-    }
-
-    #[tokio::test]
-    async fn configuration_is_isolated_from_the_starter_namespace() {
-        let mut document = ConfigDocument::new();
-        document.insert("starter_template".to_string(), json!({
-            "echo_prefix": "other",
-            "max_note_chars": 0,
-            "block_empty_turns": false
-        }));
-        let scope = Scope::new_root(document);
-        let extension = OpenaiCodexExtension;
-        extension.init(&scope).await.unwrap();
-        extension.post_init(&scope).await.unwrap();
-
-        let tool = scope.service::<ToolRegistry>().unwrap().get(ECHO_NOTE_TOOL).unwrap();
-        let output = tool.execute(&scope, &workspace_policy(64), tool_args("note", false))
-            .await.unwrap();
-        assert_eq!(output, "[echo] note");
-
-        let mut blank = turn_payload(" ");
-        let outcome = scope.hooks().trigger(&hooks::SESSION_BEFORE_TURN, &scope, &mut blank)
-            .await.unwrap();
-        assert_eq!(outcome, HookOutcome::ShortCircuit);
-    }
-
-    #[tokio::test]
-    async fn echo_note_enforces_note_limit_and_utf8_output_budget() {
-        let scope = Scope::new_root(config_document(json!({
-            "echo_prefix": "🔔",
-            "max_note_chars": 2,
-            "block_empty_turns": true
-        })));
-        let extension = OpenaiCodexExtension;
-        extension.init(&scope).await.unwrap();
-        extension.post_init(&scope).await.unwrap();
-        let tool = scope
-            .service::<ToolRegistry>()
-            .unwrap()
-            .get(ECHO_NOTE_TOOL)
-            .unwrap();
-
-        let truncated = tool
-            .execute(&scope, &workspace_policy(6), tool_args("é🍰", false))
-            .await
-            .unwrap();
-        assert_eq!(truncated, "🔔é");
-        assert_eq!(truncated.len(), 6);
-
-        let budget = 7;
-        let truncated = tool
-            .execute(&scope, &workspace_policy(budget), tool_args("é🍰", false))
-            .await
-            .unwrap();
-        assert_eq!(truncated, "🔔é");
-        assert_eq!(truncated.len(), 6);
-        assert!(truncated.len() < budget);
-
-        let uppercased = tool
-            .execute(&scope, &workspace_policy(32), tool_args("ab", true))
-            .await
-            .unwrap();
-        assert_eq!(uppercased, "🔔AB");
-
-        let error = tool
-            .execute(&scope, &workspace_policy(32), tool_args("猫犬鳥", false))
-            .await
-            .unwrap_err();
-        match error {
-            CoreError::External { message, .. } => {
-                assert!(!message.contains("猫犬鳥"));
-            }
-            error => panic!("expected an external tool error, got {error}"),
+    fn fixture() -> Credential {
+        Credential {
+            registration: Registration {
+                profile: Profile::Siwc,
+                client_id: "fixture-client".into(),
+                identity: Identity { issuer: "fixture-issuer".into(), subject: "fixture-subject".into(), workspace: None, email: None, plan: None },
+            },
+            tokens: Tokens { access_token: "fixture-token".into(), refresh_token: None, id_token: None, expires_at: i64::MAX },
         }
     }
 
     #[tokio::test]
-    async fn before_turn_short_circuits_blank_input_and_preserves_continue_payload() {
-        let scope = Scope::new_root(ConfigDocument::new());
-        let extension = OpenaiCodexExtension;
+    async fn activation_requires_both_declaration_and_vault_account() {
+        let credential = fixture();
+        let id = identity::provider_id(&credential.registration, 0);
+        let document = serde_json::json!({"openai_codex": {"active_providers": [id.clone()]}}).as_object().unwrap().clone();
+        let (scope, authority) = Scope::new_root_with_config_source(document);
+        let vault: Arc<dyn Vault> = Arc::new(MemoryVault::default());
+        scope.register_service::<dyn Vault>(vault).unwrap();
+        let extension = OpenaiCodexExtension { overrides: Mutex::new(None) };
         extension.init(&scope).await.unwrap();
-
-        let mut blank = turn_payload(" \n\t");
-        let outcome = scope
-            .hooks()
-            .trigger(&hooks::SESSION_BEFORE_TURN, &scope, &mut blank)
-            .await
-            .unwrap();
-        assert_eq!(outcome, HookOutcome::ShortCircuit);
-        assert_eq!(blank.short_circuit_reply.as_deref(), Some(EMPTY_TURN_REPLY));
-
-        let mut accepted = turn_payload("hello");
-        accepted.short_circuit_reply = Some("leave this reply alone".to_string());
-        let outcome = scope
-            .hooks()
-            .trigger(&hooks::SESSION_BEFORE_TURN, &scope, &mut accepted)
-            .await
-            .unwrap();
-        assert_eq!(outcome, HookOutcome::Continue);
-        assert_eq!(
-            accepted.short_circuit_reply.as_deref(),
-            Some("leave this reply alone")
-        );
-    }
-
-    #[tokio::test]
-    async fn config_validation_reports_independently_actionable_field_diagnostics() {
-        let scope = Scope::new_root(ConfigDocument::new());
-        let extension = OpenaiCodexExtension;
-        extension.init(&scope).await.unwrap();
-
-        let invalid_cases = [
-            (json!({ "max_note_chars": 0 }), "max_note_chars", "range"),
-            (json!({ "echo_prefix": "x".repeat(65) }), "echo_prefix", "range"),
-            (json!({ "echo_prefix": "sentinelleft\nsentinelright" }), "echo_prefix", "invalid_value"),
-            (json!({ "echo_prefix": 7 }), "echo_prefix", "invalid_type"),
-            (json!({ "max_note_chars": "many" }), "max_note_chars", "invalid_type"),
-            (json!({ "block_empty_turns": "yes" }), "block_empty_turns", "invalid_type"),
-            (json!({ "unexpected": true }), "", "unknown_field"),
-            (json!("not-a-table"), "", "invalid_type"),
-        ];
-        for (section, field, code) in invalid_cases {
-            let current = Scope::new_root(ConfigDocument::new()).config();
-            let candidate = Scope::new_root(config_document(section)).config();
-            let mut payload = ConfigValidationPayload {
-                current,
-                candidate,
-                changed_sections: vec![NAMESPACE.to_string()],
-                rejection_reason: None,
-            };
-            let outcome = scope
-                .hooks()
-                .trigger(&HOOK_CONFIG_VALIDATE, &scope, &mut payload)
-                .await
-                .unwrap();
-            assert_eq!(outcome, HookOutcome::ShortCircuit);
-            let diagnostic = payload.rejection_reason.expect("rejection diagnostic");
-            assert_eq!(diagnostic.owner(), NAMESPACE);
-            assert_eq!(diagnostic.field(), field);
-            assert_eq!(diagnostic.code(), code);
-            assert!(!diagnostic.guidance().is_empty());
-            if field == "echo_prefix" && code == "invalid_value" {
-                assert!(
-                    !diagnostic.to_string().contains("sentinelleft")
-                        && !diagnostic.to_string().contains("sentinelright"),
-                    "diagnostic must not expose raw input fragments: {diagnostic}"
-                );
-            }
-        }
-
-        let current = Scope::new_root(ConfigDocument::new()).config();
-        let candidate = Scope::new_root(ConfigDocument::new()).config();
-        let mut payload = ConfigValidationPayload {
-            current,
-            candidate,
-            changed_sections: Vec::new(),
-            rejection_reason: None,
-        };
-        let outcome = scope
-            .hooks()
-            .trigger(&HOOK_CONFIG_VALIDATE, &scope, &mut payload)
-            .await
-            .unwrap();
-        assert_eq!(outcome, HookOutcome::Continue);
-        assert!(payload.rejection_reason.is_none());
-    }
-
-    #[tokio::test]
-    async fn config_reload_is_value_free_and_changes_tool_and_hook_behavior() {
-        let (scope, authority) = Scope::new_root_with_config_source(config_document(json!({
-            "echo_prefix": "[old] ",
-            "max_note_chars": 20,
-            "block_empty_turns": false
-        })));
-        let extension = OpenaiCodexExtension;
-        extension.init(&scope).await.unwrap();
-        extension.post_init(&scope).await.unwrap();
+        let registry = scope.require_service::<ProviderRegistry>().unwrap();
+        registry.publish_initial().unwrap();
+        let state = scope.require_service::<State>().unwrap();
+        state.activate().await.unwrap();
+        assert!(registry.get(&id).is_none());
+        let accounts = state.accounts.as_ref().unwrap();
+        let generation = accounts.capture_generation().await.unwrap();
+        let gate = Arc::new(Mutex::new(accounts::CommitGate::Pending));
+        assert_eq!(accounts.upsert_fenced(credential, None, generation, gate).await.unwrap(), id);
+        state.activate().await.unwrap();
+        assert!(registry.get(&id).is_some());
+        let marker = Arc::downgrade(&state.providers.lock().unwrap().get(&id).unwrap().marker);
+        assert!(state.is_active(&id, &marker));
+        let old_generation = registry.generation();
         scope.config_store().freeze_startup().unwrap();
-
-        let invalid = config_document(json!({
-            "echo_prefix": "private\nvalue",
-            "max_note_chars": 20,
-            "block_empty_turns": false
-        }));
-        match authority.propose_reload(&scope, invalid).await.unwrap_err() {
-            CoreError::ConfigReloadRejected { reason } => {
-                assert_eq!(reason.owner(), NAMESPACE);
-                assert_eq!(reason.field(), "echo_prefix");
-                assert_eq!(reason.code(), "invalid_value");
-                assert!(!reason.to_string().contains("private"));
-            }
-            error => panic!("expected a value-free reload rejection, got {error}"),
-        }
-
-        let tool = scope
-            .service::<ToolRegistry>()
-            .unwrap()
-            .get(ECHO_NOTE_TOOL)
-            .unwrap();
-        let old_output = tool
-            .execute(&scope, &workspace_policy(64), tool_args("still active", false))
-            .await
-            .unwrap();
-        assert_eq!(old_output, "[old] still active");
-
-        let mut blank_before_reload = turn_payload(" ");
-        let outcome = scope
-            .hooks()
-            .trigger(&hooks::SESSION_BEFORE_TURN, &scope, &mut blank_before_reload)
-            .await
-            .unwrap();
-        assert_eq!(outcome, HookOutcome::Continue);
-        assert!(blank_before_reload.short_circuit_reply.is_none());
-
-        let outcome = authority
-            .propose_reload(
-                &scope,
-                config_document(json!({
-                    "echo_prefix": "[new] ",
-                    "max_note_chars": 4,
-                    "block_empty_turns": true
-                })),
-            )
-            .await
-            .unwrap();
-        assert_eq!(outcome.status, ConfigReloadStatus::Applied);
-
-        let new_output = tool
-            .execute(&scope, &workspace_policy(64), tool_args("live", true))
-            .await
-            .unwrap();
-        assert_eq!(new_output, "[new] LIVE");
-
-        let mut blank = turn_payload(" ");
-        let outcome = scope
-            .hooks()
-            .trigger(&hooks::SESSION_BEFORE_TURN, &scope, &mut blank)
-            .await
-            .unwrap();
-        assert_eq!(outcome, HookOutcome::ShortCircuit);
-        assert_eq!(blank.short_circuit_reply.as_deref(), Some(EMPTY_TURN_REPLY));
+        let changed = serde_json::json!({"openai_codex": {"active_providers": []}}).as_object().unwrap().clone();
+        authority.propose_reload(&scope, changed).await.unwrap();
+        assert!(registry.get(&id).is_none());
+        assert!(!state.is_active(&id, &marker));
+        assert!(state.owner.replace_all(old_generation, Vec::new()).is_err());
+        let restored = serde_json::json!({"openai_codex": {"active_providers": [id.clone()]}}).as_object().unwrap().clone();
+        authority.propose_reload(&scope, restored).await.unwrap();
+        state.activate().await.unwrap();
+        assert!(!state.is_active(&id, &marker));
+        let current = Arc::downgrade(&state.providers.lock().unwrap().get(&id).unwrap().marker);
+        assert!(state.is_active(&id, &current));
+        extension.shutdown(&scope).await.unwrap();
+        assert!(!state.is_active(&id, &current));
+        assert!(accounts.capture_generation().await.is_err());
     }
 
     #[tokio::test]
-    async fn engine_initializes_with_explicit_in_memory_backend_without_committing() {
-        let backend = Arc::new(InMemoryCheckpointBackend::new());
-        let backend_service: Arc<dyn CheckpointBackend> = backend.clone();
-        let engine = EngineBuilder::new()
-            .register(OpenaiCodexExtension)
-            .unwrap()
-            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-            .build()
-            .unwrap();
-        engine
-            .root_scope()
-            .register_service::<dyn CheckpointBackend>(backend_service)
-            .unwrap();
-
-        engine.init().await.unwrap();
-        let registry = engine.root_scope().service::<ToolRegistry>().unwrap();
-        assert!(registry.get(ECHO_NOTE_TOOL).is_some());
-        engine.shutdown().await.unwrap();
-        assert_eq!(backend.latest_generation(), None);
+    async fn missing_vault_reports_one_terminal_failure_without_challenge() {
+        let scope = Scope::new_root(Default::default());
+        let extension = OpenaiCodexExtension { overrides: Mutex::new(None) };
+        extension.init(&scope).await.unwrap();
+        let registry = scope.require_service::<ProviderAuthRegistry>().unwrap();
+        let (handler, target) = registry.resolve("codex").unwrap();
+        assert!(target.is_none());
+        let reporter = Arc::new(Reporter::default());
+        handler.login(None, Some("browser".into()), reporter.clone()).await.unwrap();
+        let state = scope.require_service::<State>().unwrap();
+        adapter::drain(&state).await;
+        assert!(reporter.challenges.lock().unwrap().is_empty());
+        let results = reporter.results.lock().unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_err());
+        assert_eq!(reporter.cancellations.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(handler.snapshot().challenge.is_none());
+        assert!(handler.snapshot().status.contains("Vault"));
     }
 
     #[tokio::test]
-    async fn stateless_extension_is_omitted_from_graceful_checkpoint() {
-        let backend = Arc::new(InMemoryCheckpointBackend::new());
-        let backend_service: Arc<dyn CheckpointBackend> = backend.clone();
-        let engine = EngineBuilder::new()
-            .register(OpenaiCodexExtension)
-            .unwrap()
-            .with_root_checkpoint_participation(CheckpointParticipation::Stateless)
-            .build()
-            .unwrap();
-        engine
-            .root_scope()
-            .register_service::<dyn CheckpointBackend>(backend_service)
-            .unwrap();
-
-        engine.root_scope().request_shutdown();
-        tokio::time::timeout(std::time::Duration::from_secs(5), engine.run_lifecycle())
-            .await
-            .expect("stateless lifecycle must complete")
-            .unwrap();
-        assert!(engine
-            .root_scope()
-            .service::<ToolRegistry>()
-            .unwrap()
-            .get(ECHO_NOTE_TOOL)
-            .is_some());
-
-        let checkpoint = backend
-            .load_latest()
-            .await
-            .unwrap()
-            .expect("graceful shutdown must commit a generation");
-        assert_eq!(checkpoint.generation, 1);
-        assert!(checkpoint.participants.is_empty());
+    async fn accepted_cancellation_reports_cancelled_once() {
+        let scope = Scope::new_root(Default::default());
+        let extension = OpenaiCodexExtension { overrides: Mutex::new(None) };
+        extension.init(&scope).await.unwrap();
+        let registry = scope.require_service::<ProviderAuthRegistry>().unwrap();
+        let (handler, _) = registry.resolve("codex").unwrap();
+        let reporter = Arc::new(Reporter::default());
+        handler.login(None, Some("browser".into()), reporter.clone()).await.unwrap();
+        handler.cancel().await.unwrap();
+        let state = scope.require_service::<State>().unwrap();
+        adapter::drain(&state).await;
+        assert!(reporter.challenges.lock().unwrap().is_empty());
+        assert!(reporter.results.lock().unwrap().is_empty());
+        assert_eq!(reporter.cancellations.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(handler.snapshot().status, "Login cancelled.");
     }
-
 }

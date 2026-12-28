@@ -1,4 +1,5 @@
 # Local OpenAI Codex extension
 
-- [x] Implement the template factory, configuration, guard and isolated note tool (`UCOD-API-01..02`).
-- [x] Verify `UCOD-ACC-01`.
+- [x] Native browser and device login with private command feedback (`UCOD-API-03`).
+- [x] Verified identity, Vault-backed accounts and serialized refresh (`UCOD-API-04`, `UCOD-ACC-02`).
+- [x] Physical provider registration, model discovery and Responses streaming (`UCOD-API-05`, `UCOD-ACC-03`).
