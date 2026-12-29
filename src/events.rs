@@ -180,7 +180,7 @@ impl Events {
         let cached = usage.and_then(|v| v.pointer("/input_tokens_details/cached_tokens")).and_then(Value::as_u64);
         let usage = TokenUsage { input_tokens: input.unwrap_or(0), output_tokens: output_tokens.unwrap_or(0), measured: TokenMeasurements { input_tokens: input, output_tokens, cache_read_input_tokens: cached, cache_write_input_tokens: None } };
         let finish_reason = if calls.is_empty() { FinishReason::Stop } else { FinishReason::ToolCalls };
-        let message = DialogMessage { role: Role::Assistant, content: final_text, tool_calls: calls, tool_call_id: None, timestamp_ms: 0, extra: Map::new() };
+        let message = DialogMessage { id: None, role: Role::Assistant, content: final_text, tool_calls: calls, tool_call_id: None, timestamp_ms: 0, extra: Map::new() };
         Ok((LlmResponse { message, finish_reason, usage, request_output_duration_ns: None, extra: Map::new() }, Value::Array(output)))
     }
 }

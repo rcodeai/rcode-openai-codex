@@ -14,7 +14,7 @@ pub(crate) use types::*;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
-use rcode_core::{CheckpointParticipation, ConfigPath, ConfigStore, CoreError, CoreResult, Extension, QuiescePhase, Scope, SourceContext};
+use rcode_core::{ConfigPath, ConfigStore, CoreError, CoreResult, Extension, QuiescePhase, Scope, SourceContext};
 use rcode_protocol::{LlmProvider, ProviderDeclaration, ProviderOwner, ProviderRegistry};
 use rcode_config_contract::ConfigOverrides;
 use rcode_provider_auth_contract::{Family, ProviderAuthRegistry};
@@ -74,7 +74,6 @@ pub struct OpenaiCodexExtension { overrides: Mutex<Option<ConfigOverrides>> }
 impl Extension for OpenaiCodexExtension {
     fn name(&self) -> &str { NAMESPACE }
     fn after(&self) -> &[&str] { &["config_loader", "vault"] }
-    fn checkpoint_participation(&self) -> CheckpointParticipation { CheckpointParticipation::Stateless }
 
     async fn prepare_sources(&self, ctx: &mut SourceContext<'_>) -> CoreResult<()> {
         *self.overrides.lock().unwrap_or_else(|e| e.into_inner()) = Some(ConfigOverrides::for_source(ctx)?);
