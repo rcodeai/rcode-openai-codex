@@ -9,10 +9,10 @@ use rcode_core::{CoreError, CoreResult, Scope};
 use rcode_protocol::{
     FinishReason, InvocationFailureFeedback, LlmEventStream, LlmPromptCacheResponse,
     LlmPromptCacheStream, LlmProvider, LlmRequest, LlmResponse, LlmStreamEvent,
-    NativeContinuationCapability, NativeContinuationDialect, PromptCacheBinding,
-    PromptCacheCandidate, PromptCacheContext, PromptCacheStrategy, PromptCacheStreamApproval,
-    PromptCacheStreamCandidate, ProviderFailure, ProviderModelInfo, ProviderRegistry,
-    ProviderUsageService, UsageLimit, PROVIDER_CONTINUATION_KEY,
+    ModelDiscoveryCapability, NativeContinuationCapability, NativeContinuationDialect,
+    PromptCacheBinding, PromptCacheCandidate, PromptCacheContext, PromptCacheStrategy,
+    PromptCacheStreamApproval, PromptCacheStreamCandidate, ProviderFailure, ProviderModelInfo,
+    ProviderRegistry, ProviderUsageService, UsageLimit, PROVIDER_CONTINUATION_KEY,
 };
 use serde_json::Value;
 use tokio::time::Instant;
@@ -575,6 +575,11 @@ impl LlmProvider for CodexProvider {
         self.stream_request(scope, req, Some(cache)).await
     }
 
+    // Spec: UCOD-API-05, PROTO-API-05
+    fn model_discovery(&self) -> ModelDiscoveryCapability {
+        ModelDiscoveryCapability::AutoDiscover
+    }
+
     async fn list_models(&self, scope: &Scope) -> CoreResult<Option<Vec<ProviderModelInfo>>> {
         let feedback = scope.service::<InvocationFailureFeedback>();
         let (mut response, _, _) = self.dispatch(scope, Operation::Models, None).await?;
@@ -1067,6 +1072,14 @@ mod tests {
         let mut valid = reqwest::header::HeaderMap::new();
         valid.insert("x-codex-turn-state", "  state-ok  ".parse().unwrap());
         assert_eq!(extract_turn_state(&valid).as_deref(), Some("state-ok"));
+    }
+
+    #[tokio::test]
+    async fn model_discovery_reports_auto_discover_for_all_profiles() {
+        for profile in [Profile::Siwc, Profile::Oauth, Profile::Device] {
+            let (_, provider) = test_provider(profile, "https://example.test/responses".into()).await;
+            assert_eq!(provider.model_discovery(), ModelDiscoveryCapability::AutoDiscover);
+        }
     }
 
     #[tokio::test]
