@@ -75,9 +75,18 @@ fn account_view(id: String, registration: &Registration, active: bool, pending_r
 impl State {
     async fn read_accounts(&self, include_details: bool) -> Result<Vec<Account>> {
         let _guard = self.snapshot_refresh.lock().await;
-        let accounts = self.accounts.as_ref().ok_or_else(|| "Codex accounts are unavailable: enable the Vault service.".to_string())?;
-        let entries = accounts.list_with_status().await?;
-        let listed: Vec<_> = entries.into_iter().map(|(id, registration, active, pending)| account_view(id, &registration, active, pending, include_details)).collect();
+        let entries = match self.accounts.as_ref() {
+            Some(accounts) => accounts.list_entries().await?,
+            None => {
+                self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).accounts.clear();
+                return Ok(Vec::new());
+            }
+        };
+        let listed: Vec<_> = entries.into_iter().map(|entry| {
+            let active = entry.status == crate::accounts::AccountStatus::Active && !entry.pending;
+            let pending = entry.pending || entry.status == crate::accounts::AccountStatus::Pending;
+            account_view(entry.id, &entry.registration, active, pending, include_details)
+        }).collect();
         let snapshot = listed.iter().map(|account| Account {
             id: account.id.clone(), description: account.description.clone(), active: account.active,
             pending_recovery: account.pending_recovery, details: Vec::new(),
@@ -114,7 +123,17 @@ fn select_profile(requested: Option<Profile>, saved: Option<Profile>) -> Result<
     Ok(requested.or(saved).unwrap_or(Profile::Siwc))
 }
 
+pub(crate) async fn finish_login(state: &Arc<State>, id: &str) -> Result<()> {
+    state.invalidate(id);
+    state.refresh_accounts().await.map_err(|_| "Account saved, but account status could not be refreshed.".to_string())?;
+    state.reconcile().await.map_err(|error| format!("Account saved. {error}"))?;
+    Ok(())
+}
+
 async fn authorize(state: &Arc<State>, selected_profile: Option<Profile>, provider: Option<&str>, device_client_id: Option<&str>, cancel: &CancellationToken, gate: Arc<Mutex<CommitGate>>, reporter: &dyn AuthReporter) -> Result<String> {
+    if let Some(message) = state.unavailable_reason() {
+        return Err(message.to_string());
+    }
     let accounts = state.accounts.as_ref().ok_or_else(|| "Codex accounts are unavailable: enable the Vault service.".to_string())?;
     let generation = accounts.capture_generation().await?;
     let prior = if let Some(id) = provider {
@@ -139,9 +158,7 @@ async fn authorize(state: &Arc<State>, selected_profile: Option<Profile>, provid
         result = tokio::time::timeout(Duration::from_secs(600), finish) => result.map_err(|_| "Login expired.".to_string())??,
     };
     let id = accounts.upsert_fenced(credential, provider, generation, gate).await?;
-    state.invalidate(&id);
-    state.refresh_accounts().await.map_err(|_| "Account saved, but account status could not be refreshed.".to_string())?;
-    state.reconcile().await.map_err(|error| format!("Account saved. {error}"))?;
+    finish_login(state, &id).await?;
     Ok(format!("Login completed: {id}."))
 }
 

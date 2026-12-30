@@ -908,25 +908,32 @@ mod tests {
         assert!(model_rows(&json!({"models": [{"slug": "   ", "visibility": "list"}]}), Profile::Device).is_err());
     }
 
-    struct TestVault(Mutex<Option<Vec<u8>>>);
+    struct TestVault(Mutex<std::collections::HashMap<(String, String), Vec<u8>>>);
 
     impl rcode_vault_contract::Vault for TestVault {
-        fn get<'a>(&'a self, _: &'a rcode_vault_contract::VaultKey) -> rcode_vault_contract::VaultFuture<'a, Option<rcode_vault_contract::VaultValue>> {
+        fn get<'a>(&'a self, key: &'a rcode_vault_contract::VaultKey) -> rcode_vault_contract::VaultFuture<'a, Option<rcode_vault_contract::VaultValue>> {
             Box::pin(async move {
-                self.0.lock().unwrap().as_ref().map(|value| rcode_vault_contract::VaultValue::new(value.clone())).transpose()
+                self.0.lock().unwrap().get(&(key.namespace().to_owned(), key.name().to_owned()))
+                    .map(|value| rcode_vault_contract::VaultValue::new(value.clone())).transpose()
             })
         }
-        fn put<'a>(&'a self, _: &'a rcode_vault_contract::VaultKey, value: rcode_vault_contract::VaultValue) -> rcode_vault_contract::VaultFuture<'a, ()> {
-            Box::pin(async move { *self.0.lock().unwrap() = Some(value.expose().to_vec()); Ok(()) })
+        fn put<'a>(&'a self, key: &'a rcode_vault_contract::VaultKey, value: rcode_vault_contract::VaultValue) -> rcode_vault_contract::VaultFuture<'a, ()> {
+            Box::pin(async move {
+                self.0.lock().unwrap().insert((key.namespace().to_owned(), key.name().to_owned()), value.expose().to_vec());
+                Ok(())
+            })
         }
-        fn delete<'a>(&'a self, _: &'a rcode_vault_contract::VaultKey) -> rcode_vault_contract::VaultFuture<'a, bool> {
-            Box::pin(async move { Ok(self.0.lock().unwrap().take().is_some()) })
+        fn delete<'a>(&'a self, key: &'a rcode_vault_contract::VaultKey) -> rcode_vault_contract::VaultFuture<'a, bool> {
+            Box::pin(async move {
+                Ok(self.0.lock().unwrap().remove(&(key.namespace().to_owned(), key.name().to_owned())).is_some())
+            })
         }
-        fn get_or_create<'a>(&'a self, _: &'a rcode_vault_contract::VaultKey, value: rcode_vault_contract::VaultValue) -> rcode_vault_contract::VaultFuture<'a, rcode_vault_contract::VaultValue> {
+        fn get_or_create<'a>(&'a self, key: &'a rcode_vault_contract::VaultKey, candidate: rcode_vault_contract::VaultValue) -> rcode_vault_contract::VaultFuture<'a, rcode_vault_contract::VaultValue> {
             Box::pin(async move {
                 let mut stored = self.0.lock().unwrap();
-                if let Some(bytes) = stored.as_ref() { rcode_vault_contract::VaultValue::new(bytes.clone()) }
-                else { *stored = Some(value.expose().to_vec()); Ok(value) }
+                let id = (key.namespace().to_owned(), key.name().to_owned());
+                if let Some(bytes) = stored.get(&id) { rcode_vault_contract::VaultValue::new(bytes.clone()) }
+                else { stored.insert(id, candidate.expose().to_vec()); Ok(candidate) }
             })
         }
     }
@@ -1049,8 +1056,8 @@ mod tests {
             },
         };
         let id = crate::identity::provider_id(&registration, 0);
-        let vault: Arc<dyn rcode_vault_contract::Vault> = Arc::new(TestVault(Mutex::new(None)));
-        let accounts = Arc::new(Accounts::new(vault, client.clone()));
+        let vault: Arc<dyn rcode_vault_contract::Vault> = Arc::new(TestVault(Mutex::new(std::collections::HashMap::new())));
+        let accounts = Arc::new(Accounts::new(vault, client.clone(), Some(crate::accounts::test_data_store())));
         let generation = accounts.capture_generation().await.unwrap();
         let gate = Arc::new(Mutex::new(crate::accounts::CommitGate::Pending));
         assert_eq!(accounts.upsert_fenced(credential, None, generation, gate).await.unwrap(), id);
