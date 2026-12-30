@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 mod quota;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +12,7 @@ use rcode_protocol::{
     ModelDiscoveryCapability, NativeContinuationCapability, NativeContinuationDialect,
     PromptCacheBinding, PromptCacheCandidate, PromptCacheContext, PromptCacheStrategy,
     PromptCacheStreamApproval, PromptCacheStreamCandidate, ProviderFailure, ProviderModelInfo,
-    ProviderRegistry, ProviderUsageService, UsageLimit, PROVIDER_CONTINUATION_KEY,
+    ProviderRegistry, ProviderUsageService, ThinkingLevel, UsageLimit, PROVIDER_CONTINUATION_KEY,
 };
 use serde_json::Value;
 use tokio::time::Instant;
@@ -24,6 +24,9 @@ const SIWC_RESPONSES: &str = "https://api.openai.com/v1/responses";
 const SIWC_MODELS: &str = "https://api.openai.com/v1/models";
 const DEVICE_RESPONSES: &str = "https://chatgpt.com/backend-api/codex/responses";
 const DEVICE_MODELS: &str = "https://chatgpt.com/backend-api/codex/models";
+// ChatGPT's `/backend-api/codex/models` gates models by `minimal_client_version`;
+// sending crate version `0.1.0` causes the backend to return an empty `models: []` list.
+const CODEX_MODELS_CLIENT_VERSION: &str = "1.0.0";
 const DEVICE_USAGE: &str = "https://chatgpt.com/backend-api/wham/usage";
 const MAX_USAGE: usize = 1024 * 1024;
 const MAX_MODELS: usize = 4 * 1024 * 1024;
@@ -184,18 +187,93 @@ fn status_failure(response: &reqwest::Response) -> ProviderFailure {
     ProviderFailure::Http { status: response.status().as_u16(), retry_after }
 }
 
+fn valid_model_label(value: &str) -> bool {
+    !value.trim().is_empty() && !value.chars().any(char::is_control)
+}
+
+fn row_visible(row: &Value, profile: Profile) -> bool {
+    match profile {
+        Profile::Siwc => row.get("visibility").and_then(Value::as_str) == Some("list"),
+        Profile::Device | Profile::Oauth => row
+            .get("visibility")
+            .and_then(Value::as_str)
+            .is_none_or(|v| v == "list"),
+    }
+}
+
+fn parse_thinking_levels(value: Option<&Value>) -> Option<Vec<ThinkingLevel>> {
+    let entries = value?.as_array()?;
+    let mut levels = Vec::new();
+    for entry in entries {
+        let Some(token) = entry
+            .get("effort")
+            .and_then(Value::as_str)
+            .or_else(|| entry.as_str())
+        else {
+            continue;
+        };
+        let Some(level) = ThinkingLevel::parse(token) else {
+            continue;
+        };
+        if !levels.contains(&level) {
+            levels.push(level);
+        }
+    }
+    (!levels.is_empty()).then_some(levels)
+}
+
+fn parse_vision(value: Option<&Value>) -> Option<bool> {
+    let entries = value?.as_array()?;
+    let mut saw_string = false;
+    let mut has_image = false;
+    for entry in entries {
+        if let Some(modality) = entry.as_str() {
+            saw_string = true;
+            if modality == "image" {
+                has_image = true;
+            }
+        }
+    }
+    saw_string.then_some(has_image)
+}
+
 fn model_rows(value: &Value, profile: Profile) -> CoreResult<Vec<ProviderModelInfo>> {
-    let rows = value.get("models").and_then(Value::as_array).ok_or_else(|| error("Malformed model list"))?;
-    rows.iter().filter(|row| profile != Profile::Siwc || row.get("visibility").and_then(Value::as_str) == Some("list")).map(|row| {
-        let id = row.get("slug").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| error("Malformed model list"))?;
-        Ok(ProviderModelInfo {
+    let rows = value
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or_else(|| error("Malformed model list"))?;
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+    for row in rows.iter().filter(|row| row_visible(row, profile)) {
+        let id = row
+            .get("slug")
+            .and_then(Value::as_str)
+            .filter(|s| valid_model_label(s))
+            .ok_or_else(|| error("Malformed model list"))?;
+        if !seen.insert(id.to_owned()) {
+            continue;
+        }
+        models.push(ProviderModelInfo {
             id: id.to_owned(),
-            display_name: row.get("display_name").and_then(Value::as_str).map(str::to_owned),
-            context_window: row.get("context_window").and_then(Value::as_u64),
-            max_output_tokens: row.get("max_output_tokens").and_then(Value::as_u64),
-            thinking_levels: None, vision: None, tool_calling: None,
-        })
-    }).collect()
+            display_name: row
+                .get("display_name")
+                .and_then(Value::as_str)
+                .filter(|s| valid_model_label(s))
+                .map(str::to_owned),
+            context_window: row
+                .get("context_window")
+                .and_then(Value::as_u64)
+                .filter(|v| *v > 0),
+            max_output_tokens: row
+                .get("max_output_tokens")
+                .and_then(Value::as_u64)
+                .filter(|v| *v > 0),
+            thinking_levels: parse_thinking_levels(row.get("supported_reasoning_levels")),
+            vision: parse_vision(row.get("input_modalities")),
+            tool_calling: None,
+        });
+    }
+    Ok(models)
 }
 
 fn registration_matches(a: &Registration, b: &Registration) -> bool {
@@ -248,7 +326,7 @@ impl CodexProvider {
 
     fn resolve_endpoint(&self, profile: Profile, operation: Operation<'_>) -> Option<&str> {
         #[cfg(test)]
-        if matches!(operation, Operation::Inference(_)) {
+        if matches!(operation, Operation::Inference(_) | Operation::Models) {
             if let Some(url) = self.endpoint_override.as_deref() {
                 return Some(url);
             }
@@ -306,11 +384,14 @@ impl CodexProvider {
         let profile = credential.registration.profile;
         let mut builder = if matches!(operation, Operation::Inference(_)) { client.post(url) } else { client.get(url).timeout(Duration::from_secs(30)) };
         builder = builder.bearer_auth(&credential.tokens.access_token);
+        if matches!(operation, Operation::Models) {
+            builder = builder.header(reqwest::header::ACCEPT, "application/json");
+        }
         if profile.is_codex() {
             let workspace = credential.registration.identity.workspace.as_deref().filter(|s| !s.is_empty())
                 .ok_or_else(|| error("Account has no selected workspace"))?;
             builder = builder.header("ChatGPT-Account-Id", workspace).header("originator", "rcode");
-            if matches!(operation, Operation::Models) { builder = builder.query(&[("client_version", env!("CARGO_PKG_VERSION"))]); }
+            if matches!(operation, Operation::Models) { builder = builder.query(&[("client_version", CODEX_MODELS_CLIENT_VERSION)]); }
             if matches!(operation, Operation::Inference(_)) {
                 if let Some(session_id) = routing.session_id {
                     builder = builder.header("session-id", session_id);
@@ -583,7 +664,7 @@ impl LlmProvider for CodexProvider {
     async fn list_models(&self, scope: &Scope) -> CoreResult<Option<Vec<ProviderModelInfo>>> {
         let feedback = scope.service::<InvocationFailureFeedback>();
         let (mut response, _, _) = self.dispatch(scope, Operation::Models, None).await?;
-        let profile = if response.url().path().starts_with("/backend-api/") { Profile::Device } else { Profile::Siwc };
+        let profile = self.registration.profile;
         let mut bytes = Vec::new();
         loop {
             let chunk = tokio::select! {
@@ -696,32 +777,135 @@ mod tests {
     fn oauth_codex_requests_use_account_headers_and_endpoints() {
         use crate::{Identity, Tokens};
         let client = reqwest::Client::new();
-        let credential = Credential {
-            registration: Registration {
-                profile: Profile::Oauth, client_id: "client".into(),
-                identity: Identity { issuer: "issuer".into(), subject: "subject".into(), workspace: Some("workspace".into()), email: None, plan: None, display_name: None, workspace_name: None },
-            },
-            tokens: Tokens { access_token: "fixture".into(), refresh_token: None, id_token: None, expires_at: 100 },
-        };
         let request: LlmRequest = serde_json::from_value(json!({
             "provider":"codex-test","model":"model","messages":[],"tools":[],
             "temperature":null,"max_tokens":null,"timeout_ms":null,"max_retries":null
         })).unwrap();
-        for (operation, expected) in [
-            (Operation::Inference(&request), DEVICE_RESPONSES),
-            (Operation::Models, DEVICE_MODELS),
-            (Operation::Usage, DEVICE_USAGE),
-        ] {
-            let url = endpoint(Profile::Oauth, operation).unwrap();
-            let wire = CodexProvider::builder(url, &client, &credential, operation, None, RoutingHeaders::default()).unwrap().build().unwrap();
-            assert_eq!(wire.url().as_str().split('?').next().unwrap(), expected);
-            assert_eq!(wire.headers()["originator"], "rcode");
-            assert_eq!(wire.headers()["chatgpt-account-id"], "workspace");
-            assert!(wire.headers().get("session-id").is_none());
-            assert!(wire.headers().get("x-codex-turn-state").is_none());
+        for profile in [Profile::Oauth, Profile::Device] {
+            let credential = Credential {
+                registration: Registration {
+                    profile, client_id: "client".into(),
+                    identity: Identity { issuer: "issuer".into(), subject: "subject".into(), workspace: Some("workspace".into()), email: None, plan: None, display_name: None, workspace_name: None },
+                },
+                tokens: Tokens { access_token: "fixture".into(), refresh_token: None, id_token: None, expires_at: 100 },
+            };
+            for (operation, expected) in [
+                (Operation::Inference(&request), DEVICE_RESPONSES),
+                (Operation::Models, DEVICE_MODELS),
+                (Operation::Usage, DEVICE_USAGE),
+            ] {
+                let url = endpoint(profile, operation).unwrap();
+                let wire = CodexProvider::builder(url, &client, &credential, operation, None, RoutingHeaders::default()).unwrap().build().unwrap();
+                assert_eq!(wire.url().as_str().split('?').next().unwrap(), expected);
+                assert_eq!(wire.headers()["originator"], "rcode");
+                assert_eq!(wire.headers()["chatgpt-account-id"], "workspace");
+                assert!(wire.headers().get("session-id").is_none());
+                assert!(wire.headers().get("x-codex-turn-state").is_none());
+                if matches!(operation, Operation::Models) {
+                    assert_eq!(wire.url().query(), Some("client_version=1.0.0"));
+                    assert_eq!(wire.headers()[reqwest::header::ACCEPT], "application/json");
+                }
+            }
         }
+        let siwc_credential = Credential {
+            registration: Registration {
+                profile: Profile::Siwc, client_id: "client".into(),
+                identity: Identity { issuer: "issuer".into(), subject: "subject".into(), workspace: None, email: None, plan: None, display_name: None, workspace_name: None },
+            },
+            tokens: Tokens { access_token: "fixture".into(), refresh_token: None, id_token: None, expires_at: 100 },
+        };
+        let siwc_wire = CodexProvider::builder(SIWC_MODELS, &client, &siwc_credential, Operation::Models, None, RoutingHeaders::default()).unwrap().build().unwrap();
+        assert_eq!(siwc_wire.url().as_str(), SIWC_MODELS);
+        assert!(siwc_wire.url().query().is_none());
+        assert_eq!(siwc_wire.headers()[reqwest::header::ACCEPT], "application/json");
+        assert!(siwc_wire.headers().get("originator").is_none());
+        assert!(siwc_wire.headers().get("chatgpt-account-id").is_none());
         let models = model_rows(&json!({"models":[{"slug":"model"}]}), Profile::Oauth).unwrap();
         assert_eq!(models[0].id, "model");
+    }
+
+    #[test]
+    fn model_rows_projects_metadata_filters_hidden_and_deduplicates() {
+        let payload = json!({
+            "models": [
+                {
+                    "slug": "listed-model",
+                    "display_name": "Listed Model",
+                    "visibility": "list",
+                    "context_window": 272000,
+                    "max_output_tokens": 32768,
+                    "supported_reasoning_levels": [
+                        {"effort": "low", "description": "fast"},
+                        {"effort": "xhigh"},
+                        {"effort": "low"},
+                        {"effort": "default"},
+                        {"effort": "auto"},
+                        {"effort": "bad value"},
+                        {"effort": "persistent"}
+                    ],
+                    "input_modalities": ["text", "image"]
+                },
+                {
+                    "slug": "listed-model",
+                    "display_name": "Duplicate Ignored",
+                    "visibility": "list",
+                    "context_window": 100
+                },
+                {
+                    "slug": "omitted-vis",
+                    "display_name": "   ",
+                    "context_window": 0,
+                    "max_output_tokens": 0,
+                    "input_modalities": ["text"]
+                },
+                {
+                    "slug": "empty-modalities",
+                    "display_name": "Bad\nName",
+                    "input_modalities": []
+                },
+                {
+                    "slug": "hidden-model",
+                    "visibility": "hide"
+                },
+                {
+                    "slug": "none-model",
+                    "visibility": "none"
+                }
+            ]
+        });
+
+        for profile in [Profile::Oauth, Profile::Device] {
+            let models = model_rows(&payload, profile).unwrap();
+            let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+            assert_eq!(ids, vec!["listed-model", "omitted-vis", "empty-modalities"]);
+            assert_eq!(models[0].display_name.as_deref(), Some("Listed Model"));
+            assert_eq!(models[0].context_window, Some(272000));
+            assert_eq!(models[0].max_output_tokens, Some(32768));
+            assert_eq!(
+                models[0].thinking_levels,
+                Some(vec![
+                    ThinkingLevel::Low,
+                    ThinkingLevel::Xhigh,
+                    ThinkingLevel::Custom("persistent".into()),
+                ])
+            );
+            assert_eq!(models[0].vision, Some(true));
+            assert_eq!(models[0].tool_calling, None);
+            assert_eq!(models[1].display_name, None);
+            assert_eq!(models[1].context_window, None);
+            assert_eq!(models[1].max_output_tokens, None);
+            assert_eq!(models[1].thinking_levels, None);
+            assert_eq!(models[1].vision, Some(false));
+            assert_eq!(models[2].display_name, None);
+            assert_eq!(models[2].vision, None);
+        }
+
+        let siwc = model_rows(&payload, Profile::Siwc).unwrap();
+        assert_eq!(siwc.len(), 1);
+        assert_eq!(siwc[0].id, "listed-model");
+
+        assert!(model_rows(&json!({"models": [{"slug": "bad\nslug", "visibility": "list"}]}), Profile::Oauth).is_err());
+        assert!(model_rows(&json!({"models": [{"slug": "   ", "visibility": "list"}]}), Profile::Device).is_err());
     }
 
     struct TestVault(Mutex<Option<Vec<u8>>>);
@@ -1079,6 +1263,102 @@ mod tests {
         for profile in [Profile::Siwc, Profile::Oauth, Profile::Device] {
             let (_, provider) = test_provider(profile, "https://example.test/responses".into()).await;
             assert_eq!(provider.model_discovery(), ModelDiscoveryCapability::AutoDiscover);
+        }
+    }
+
+    async fn spawn_models_mock_server(body: String) -> (String, tokio::task::JoinHandle<(String, Vec<(String, String)>)>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/models");
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF before headers");
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = std::str::from_utf8(&buf[..header_end]).unwrap();
+            let mut lines = head.split("\r\n");
+            let target = lines.next().unwrap().split_whitespace().nth(1).unwrap().to_owned();
+            let mut headers = Vec::new();
+            for line in lines {
+                if line.is_empty() { break; }
+                if let Some((name, value)) = line.split_once(':') {
+                    headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            (target, headers)
+        });
+        (url, task)
+    }
+
+    #[tokio::test]
+    async fn list_models_sends_codex_client_version_and_parses_catalog() {
+        let body = json!({
+            "models": [
+                {
+                    "slug": "gpt-test-codex",
+                    "display_name": "GPT Test Codex",
+                    "visibility": "list",
+                    "context_window": 272000,
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
+                    "input_modalities": ["text", "image"]
+                },
+                {
+                    "slug": "no-visibility",
+                    "display_name": "No Visibility",
+                    "context_window": 128000,
+                    "input_modalities": ["text"]
+                },
+                {
+                    "slug": "hidden",
+                    "visibility": "hide"
+                }
+            ]
+        })
+        .to_string();
+        let scope = Scope::new_root(Default::default());
+
+        for profile in [Profile::Oauth, Profile::Device, Profile::Siwc] {
+            let (url, server) = spawn_models_mock_server(body.clone()).await;
+            let (_, provider) = test_provider(profile, url).await;
+            let models = provider.list_models(&scope).await.unwrap().expect("models supported");
+            let (target, headers) = server.await.unwrap();
+
+            assert_eq!(header_value(&headers, "accept"), Some("application/json"));
+            if profile.is_codex() {
+                assert_eq!(target, "/models?client_version=1.0.0");
+                assert_eq!(header_value(&headers, "originator"), Some("rcode"));
+                assert_eq!(header_value(&headers, "chatgpt-account-id"), Some("workspace"));
+                assert_eq!(models.len(), 2);
+                assert_eq!(models[1].id, "no-visibility");
+                assert_eq!(models[1].vision, Some(false));
+            } else {
+                assert_eq!(target, "/models");
+                assert!(header_value(&headers, "originator").is_none());
+                assert!(header_value(&headers, "chatgpt-account-id").is_none());
+                assert_eq!(models.len(), 1);
+            }
+            assert_eq!(models[0].id, "gpt-test-codex");
+            assert_eq!(models[0].display_name.as_deref(), Some("GPT Test Codex"));
+            assert_eq!(models[0].context_window, Some(272000));
+            assert_eq!(
+                models[0].thinking_levels,
+                Some(vec![ThinkingLevel::Low, ThinkingLevel::High])
+            );
+            assert_eq!(models[0].vision, Some(true));
         }
     }
 
