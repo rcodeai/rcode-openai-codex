@@ -94,7 +94,8 @@ pub(crate) fn project_output(items: &[Value]) -> Result<(String, Vec<ToolCallReq
 
 /// Encode a stateless streaming Responses request. `scope` identifies the active account and route.
 /// User message `extra.images`, when present, is an array of image URLs or data URLs.
-pub(crate) fn encode(req: &LlmRequest, profile: Profile, scope: &str) -> Result<Value> {
+// Spec: UCOD-API-05, PROTO-API-05
+pub(crate) fn encode(req: &LlmRequest, profile: Profile, scope: &str, prompt_cache_key: Option<&str>) -> Result<Value> {
     if scope.is_empty() { return Err("Missing native continuation scope".into()); }
     let mut input = Vec::new();
     let mut pending = HashSet::new();
@@ -158,8 +159,13 @@ pub(crate) fn encode(req: &LlmRequest, profile: Profile, scope: &str) -> Result<
         }
     }
     if !pending.is_empty() { return Err("Missing tool results".into()); }
-    let mut body = json!({"model":req.model,"input":input,"stream":true,"store":false});
-    if profile.is_codex() { body["include"] = json!(["reasoning.encrypted_content"]); }
+    let mut body = json!({"model":req.model,"input":input,"stream":true,"store":false,"include":["reasoning.encrypted_content"]});
+    if let Some(key) = prompt_cache_key {
+        if key.is_empty() || key.len() > 64 {
+            return Err("Invalid prompt cache key".into());
+        }
+        body["prompt_cache_key"] = json!(key);
+    }
     if let Some(instructions) = &req.system_prompt { body["instructions"] = json!(instructions); }
     else if profile.is_codex() { body["instructions"] = json!(""); }
     if let Some(level) = &req.thinking_level {
@@ -189,9 +195,11 @@ mod tests {
     fn stateless_request_and_images() {
         let mut req = request();
         req.messages[0].extra.insert("images".into(), json!(["data:image/png;base64,AA=="]));
-        let body = encode(&req, Profile::Siwc, "account").unwrap();
+        let body = encode(&req, Profile::Siwc, "account", None).unwrap();
         assert_eq!(body["store"], false);
         assert_eq!(body["stream"], true);
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        assert!(body.get("prompt_cache_key").is_none());
         assert_eq!(body["input"][0]["content"][1]["image_url"], "data:image/png;base64,AA==");
         assert!(body.get("previous_response_id").is_none());
         assert!(body.get("temperature").is_none());
@@ -208,10 +216,10 @@ mod tests {
         })).unwrap();
         message.extra.insert(PROVIDER_CONTINUATION_KEY.into(), envelope);
         req.messages.push(message);
-        assert_eq!(encode(&req, Profile::Siwc, "account").unwrap()["input"][1], items[0]);
-        assert!(encode(&req, Profile::Siwc, "other").is_err());
+        assert_eq!(encode(&req, Profile::Siwc, "account", None).unwrap()["input"][1], items[0]);
+        assert!(encode(&req, Profile::Siwc, "other", None).is_err());
         req.messages[0].content = "changed".into();
-        assert!(encode(&req, Profile::Siwc, "account").is_err());
+        assert!(encode(&req, Profile::Siwc, "account", None).is_err());
     }
 
     #[test]
@@ -235,12 +243,12 @@ mod tests {
                 "role":"tool","content":"result","tool_call_id":id,"timestamp_ms":0
             })).unwrap());
         }
-        let body = encode(&req, Profile::Device, "device-account").unwrap();
+        let body = encode(&req, Profile::Device, "device-account", None).unwrap();
         assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(&body["input"].as_array().unwrap()[1..4], items.as_array().unwrap());
         assert_eq!(body["input"][4]["call_id"], "c2");
         assert_eq!(body["input"][5]["call_id"], "c1");
-        let oauth = encode(&req, Profile::Oauth, "device-account").unwrap();
+        let oauth = encode(&req, Profile::Oauth, "device-account", None).unwrap();
         assert_eq!(oauth, body);
     }
 
@@ -251,13 +259,42 @@ mod tests {
         req.tools.push(rcode_protocol::ToolDefinition {
             name: "search".into(), description: "Search".into(), parameters: Vec::new(), raw_json_schema: None,
         });
-        let oauth = encode(&req, Profile::Oauth, "account").unwrap();
-        let device = encode(&req, Profile::Device, "account").unwrap();
+        let oauth = encode(&req, Profile::Oauth, "account", None).unwrap();
+        let device = encode(&req, Profile::Device, "account", None).unwrap();
+        let siwc = encode(&req, Profile::Siwc, "account", None).unwrap();
         assert_eq!(oauth, device);
         assert_eq!(oauth["instructions"], "");
         assert_eq!(oauth["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(oauth["tools"][0]["type"], "function");
-        assert_eq!(encode(&req, Profile::Siwc, "account").unwrap()["tools"][0]["type"], "namespace");
+        assert_eq!(siwc["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(siwc["tools"][0]["type"], "namespace");
+    }
+
+    #[test]
+    fn prompt_cache_key_is_validated_and_independent_of_continuation_prefix() {
+        let req = request();
+        let key = "a".repeat(64);
+        for profile in [Profile::Siwc, Profile::Oauth, Profile::Device] {
+            let without = encode(&req, profile, "account", None).unwrap();
+            assert!(without.get("prompt_cache_key").is_none());
+            let with = encode(&req, profile, "account", Some(&key)).unwrap();
+            assert_eq!(with["prompt_cache_key"], key);
+            assert_eq!(with["include"], json!(["reasoning.encrypted_content"]));
+            assert!(encode(&req, profile, "account", Some("")).is_err());
+            let too_long = "a".repeat(65);
+            assert!(encode(&req, profile, "account", Some(&too_long)).is_err());
+        }
+        let items = json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}]);
+        let before = prefix(&req, req.messages.len()).unwrap();
+        let env_without = continuation(&req, "account", items).unwrap();
+        let mut req_with_key = req.clone();
+        let mut message: DialogMessage = serde_json::from_value(json!({
+            "role":"assistant","content":"answer","timestamp_ms":0
+        })).unwrap();
+        message.extra.insert(PROVIDER_CONTINUATION_KEY.into(), env_without);
+        req_with_key.messages.push(message);
+        assert_eq!(prefix(&req, req.messages.len()).unwrap(), before);
+        assert!(encode(&req_with_key, Profile::Oauth, "account", Some(&key)).is_ok());
     }
 
     #[test]

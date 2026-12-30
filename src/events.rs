@@ -6,16 +6,19 @@ const MAX_LINE: usize = 1024 * 1024;
 const MAX_EVENT: usize = 4 * 1024 * 1024;
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 
-/// Incrementally decodes Responses SSE bytes until a terminal event.
+/// Incrementally decodes Responses SSE bytes through EOF, validating the terminal tail.
+// Spec: UCOD-API-05, PROTO-API-05
 #[derive(Default)]
 pub(crate) struct Events {
     line: Vec<u8>,
     data: Vec<u8>,
+    has_data: bool,
     text: String,
     arguments: BTreeMap<u64, String>,
     items: BTreeMap<u64, Value>,
     items_size: usize,
     terminal: Option<Value>,
+    sentinel_seen: bool,
     failed: bool,
     upstream_failure: bool,
     upstream_status: Option<u16>,
@@ -41,7 +44,6 @@ impl Events {
     fn push_inner(&mut self, chunk: &[u8]) -> Result<Vec<LlmStreamEvent>, String> {
         let mut events = Vec::new();
         for &byte in chunk {
-            if self.terminal.is_some() { break; }
             if self.pending_cr {
                 self.pending_cr = false;
                 if byte == b'\n' { continue; }
@@ -59,8 +61,16 @@ impl Events {
 
     fn line(&mut self, events: &mut Vec<LlmStreamEvent>) -> Result<(), String> {
         if self.line.is_empty() {
-            if !self.data.is_empty() {
+            if self.has_data {
+                self.has_data = false;
                 let data = std::mem::take(&mut self.data);
+                if data == b"[DONE]" {
+                    if self.terminal.is_none() || self.sentinel_seen {
+                        return Err("Unexpected stream sentinel".into());
+                    }
+                    self.sentinel_seen = true;
+                    return Ok(());
+                }
                 let value: Value = serde_json::from_slice(&data).map_err(|_| "Malformed response event")?;
                 self.event(value, events)?;
             }
@@ -69,11 +79,17 @@ impl Events {
         let line = std::str::from_utf8(&self.line).map_err(|_| "Invalid response stream encoding")?;
         if let Some(rest) = line.strip_prefix("data:") {
             let rest = rest.strip_prefix(' ').unwrap_or(rest);
-            if self.data.len().saturating_add(rest.len() + 1) > MAX_EVENT { return Err("Response event too large".into()); }
-            if !self.data.is_empty() { self.data.push(b'\n'); }
+            let added = rest.len() + usize::from(self.has_data);
+            if self.data.len().saturating_add(added) > MAX_EVENT { return Err("Response event too large".into()); }
+            if self.has_data { self.data.push(b'\n'); }
+            self.has_data = true;
             self.data.extend_from_slice(rest.as_bytes());
         } else if line == "data" {
-            if !self.data.is_empty() { self.data.push(b'\n'); }
+            if self.has_data {
+                if self.data.len().saturating_add(1) > MAX_EVENT { return Err("Response event too large".into()); }
+                self.data.push(b'\n');
+            }
+            self.has_data = true;
         }
         self.line.clear();
         Ok(())
@@ -150,7 +166,7 @@ impl Events {
 
     /// Returns the final response and the complete native output array for continuation.
     pub(crate) fn finish(mut self) -> Result<(LlmResponse, Value), String> {
-        if self.failed || !self.line.is_empty() || !self.data.is_empty() { return Err("Interrupted response stream".into()); }
+        if self.failed || !self.line.is_empty() || self.has_data || !self.data.is_empty() { return Err("Interrupted response stream".into()); }
         let response = self.terminal.take().ok_or("Response stream ended before completion")?;
         let output = if let Some(output) = response.get("output").and_then(Value::as_array) {
             for (&index, item) in &self.items {
@@ -260,5 +276,50 @@ mod tests {
         assert!(failed.finish().is_err());
         let mut malformed = Events::new();
         assert!(malformed.push(b"data: not-json\n\n").is_err());
+    }
+
+    #[test]
+    fn parses_cached_tokens_and_validates_terminal_tail() {
+        let completed = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":1000,\"output_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":768}}}}\n\n";
+        let mut valid = Events::new();
+        valid.push(completed.as_bytes()).unwrap();
+        valid.push(b"data: [DONE]\n\n").unwrap();
+        let (response, _) = valid.finish().unwrap();
+        assert_eq!(response.usage.measured.cache_read_input_tokens, Some(768));
+
+        let mut pre_sentinel = Events::new();
+        assert!(pre_sentinel.push(b"data: [DONE]\n\n").is_err());
+        assert!(pre_sentinel.finish().is_err());
+
+        let mut dup_sentinel = Events::new();
+        dup_sentinel.push(completed.as_bytes()).unwrap();
+        dup_sentinel.push(b"data: [DONE]\n\n").unwrap();
+        assert!(dup_sentinel.push(b"data: [DONE]\n\n").is_err());
+        assert!(dup_sentinel.finish().is_err());
+
+        let mut extra_event = Events::new();
+        extra_event.push(completed.as_bytes()).unwrap();
+        assert!(extra_event.push(b"data: {\"type\":\"response.created\"}\n\n").is_err());
+        assert!(extra_event.finish().is_err());
+
+        let mut empty_data = Events::new();
+        empty_data.push(completed.as_bytes()).unwrap();
+        assert!(empty_data.push(b"data:\n\n").is_err());
+        assert!(empty_data.finish().is_err());
+
+        let mut partial_line = Events::new();
+        partial_line.push(completed.as_bytes()).unwrap();
+        partial_line.push(b"data: [DONE").unwrap();
+        assert!(partial_line.finish().is_err());
+
+        let mut partial_frame = Events::new();
+        partial_frame.push(completed.as_bytes()).unwrap();
+        partial_frame.push(b"data: [DONE]\n").unwrap();
+        assert!(partial_frame.finish().is_err());
+
+        let mut bad_utf8 = Events::new();
+        bad_utf8.push(completed.as_bytes()).unwrap();
+        assert!(bad_utf8.push(b":\xff\n").is_err());
+        assert!(bad_utf8.finish().is_err());
     }
 }
