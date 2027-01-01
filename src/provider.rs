@@ -528,6 +528,10 @@ impl CodexProvider {
     }
 
     async fn stream_request(&self, scope: &Scope, req: &LlmRequest, cache: Option<&PromptCacheContext>) -> CoreResult<LlmPromptCacheStream> {
+        // Spec: PROTO-API-05
+        if !req.native_tool_appends.is_empty() {
+            return Err(error("Native tool appends are not supported"));
+        }
         let started = Instant::now();
         let deadline = req.timeout_ms.filter(|ms| *ms > 0).map(|ms| started + Duration::from_millis(ms));
         let feedback = scope.service::<InvocationFailureFeedback>();
@@ -1072,6 +1076,23 @@ mod tests {
             "tools": [], "temperature": null, "max_tokens": null, "timeout_ms": null,
             "streaming_timeout_ms": null, "max_retries": null
         })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_tool_appends_rejected_before_http_dispatch() {
+        // Spec: PROTO-API-05
+        let (url, server) = spawn_mock_server(vec![]).await;
+        let (id, provider) = test_provider(Profile::Oauth, url).await;
+        let scope = Scope::new_root(Default::default());
+        let mut req = test_request(&id, "model");
+        req.native_tool_appends.push(rcode_protocol::NativeToolAppend {
+            before_message: 1,
+            add: Vec::new(),
+            remove: Vec::new(),
+        });
+        assert!(matches!(provider.complete(&scope, &req).await, Err(CoreError::External { .. })));
+        assert!(matches!(provider.stream(&scope, &req).await, Err(CoreError::External { .. })));
+        assert!(server.await.unwrap().is_empty());
     }
 
     fn record_from(candidate: PromptCacheCandidate, usage: rcode_protocol::TokenMeasurements) -> rcode_protocol::SessionPromptCache {

@@ -96,6 +96,8 @@ pub(crate) fn project_output(items: &[Value]) -> Result<(String, Vec<ToolCallReq
 /// User message `extra.images`, when present, is an array of image URLs or data URLs.
 // Spec: UCOD-API-05, PROTO-API-05
 pub(crate) fn encode(req: &LlmRequest, profile: Profile, scope: &str, prompt_cache_key: Option<&str>) -> Result<Value> {
+    // Spec: PROTO-API-05
+    if !req.native_tool_appends.is_empty() { return Err("Native tool appends are not supported".into()); }
     if scope.is_empty() { return Err("Missing native continuation scope".into()); }
     let mut input = Vec::new();
     let mut pending = HashSet::new();
@@ -189,6 +191,18 @@ mod tests {
             "tools":[], "temperature":null, "max_tokens":null, "timeout_ms":null,
             "streaming_timeout_ms":null, "max_retries":null
         })).unwrap()
+    }
+
+    #[test]
+    fn rejects_nonempty_native_tool_appends() {
+        // Spec: PROTO-API-05
+        let mut req = request();
+        req.native_tool_appends.push(rcode_protocol::NativeToolAppend {
+            before_message: 1,
+            add: Vec::new(),
+            remove: Vec::new(),
+        });
+        assert!(encode(&req, Profile::Siwc, "account", None).is_err());
     }
 
     #[test]
