@@ -551,18 +551,25 @@ impl CodexProvider {
         let state = StreamState {
             response, events: Events::new(), pending: VecDeque::new(), request: req.clone(),
             native_scope: self.continuation_scope.clone(), cancellation: scope.cancellation().clone(), feedback,
-            deadline, idle_ms: req.streaming_timeout_ms.or(req.timeout_ms).filter(|ms| *ms > 0), total: 0,
+            deadline, idle_deadline: None, first_nonempty: false,
+            idle_ms: req.streaming_timeout_ms.or(req.timeout_ms).filter(|ms| *ms > 0), total: 0,
             approval,
         };
         let stream = Box::pin(stream::unfold(Some(state), |state| async move {
             let mut state = state?;
             loop {
                 if let Some(event) = state.pending.pop_front() { return Some((Ok(event), Some(state))); }
-                let idle = state.idle_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-                let deadline = match (state.deadline, idle) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
+                // The request deadline ends at the first nonempty body bytes; afterwards only
+                // the idle deadline applies, reset by every nonempty chunk (partial frames and
+                // heartbeats included). Spec: PROTO-API-05, UCOD-ACC-03.
+                let deadline = if state.first_nonempty {
+                    state.idle_deadline.zip(state.idle_ms).map(|(at, ms)| (at, "OpenAI Codex stream idle", ms))
+                } else {
+                    state.deadline.zip(state.request.timeout_ms).map(|(at, ms)| (at, "OpenAI Codex request", ms))
+                };
                 let read = async {
-                    if let Some(deadline) = deadline {
-                        tokio::time::timeout_at(deadline, state.response.chunk()).await.map_err(|_| ())
+                    if let Some((at, operation, ms)) = deadline {
+                        tokio::time::timeout_at(at, state.response.chunk()).await.map_err(|_| (operation, ms))
                     } else { Ok(state.response.chunk().await) }
                 };
                 let result = tokio::select! {
@@ -570,9 +577,16 @@ impl CodexProvider {
                     result = read => result,
                 };
                 match result {
-                    Err(()) => { record(&state.feedback, ProviderFailure::Timeout); return Some((Err(timeout_error(state.idle_ms.or(state.request.timeout_ms).unwrap_or(0))), None)); }
+                    Err((operation, timeout_ms)) => {
+                        record(&state.feedback, ProviderFailure::Timeout);
+                        return Some((Err(CoreError::Timeout { operation: operation.into(), timeout_ms }), None));
+                    }
                     Ok(Err(e)) => { record(&state.feedback, if e.is_timeout() { ProviderFailure::Timeout } else { ProviderFailure::Network }); return Some((Err(error("Response stream failed")), None)); }
                     Ok(Ok(Some(chunk))) => {
+                        if !chunk.is_empty() {
+                            state.first_nonempty = true;
+                            state.idle_deadline = state.idle_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+                        }
                         state.total = state.total.saturating_add(chunk.len());
                         if state.total > MAX_STREAM { record(&state.feedback, ProviderFailure::Other); return Some((Err(error("Response stream too large")), None)); }
                         match state.events.push(&chunk) {
@@ -624,6 +638,8 @@ struct StreamState {
     cancellation: CancellationToken,
     feedback: Option<Arc<InvocationFailureFeedback>>,
     deadline: Option<Instant>,
+    idle_deadline: Option<Instant>,
+    first_nonempty: bool,
     idle_ms: Option<u64>,
     total: usize,
     approval: Option<PromptCacheStreamApproval>,
@@ -1443,6 +1459,239 @@ mod tests {
         assert_eq!(service.accepted.load(Ordering::SeqCst), 0);
         Observation { service: service.clone(), epoch: 2 }.finish("id", "identity", true, true, limits, now, 1);
         assert_eq!(service.accepted.load(Ordering::SeqCst), 1);
+    }
+
+    /// Close-delimited HTTP/1.1 loopback server writing timed body chunks on one connection.
+    async fn spawn_timed_server(
+        header_delay: Duration,
+        chunks: Vec<(Duration, String)>,
+        hold_open: Duration,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/responses", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 { return; }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+            }
+            tokio::time::sleep(header_delay).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            if stream.write_all(head.as_bytes()).await.is_err() { return; }
+            for (delay, body) in chunks {
+                if !delay.is_zero() { tokio::time::sleep(delay).await; }
+                if stream.write_all(body.as_bytes()).await.is_err() { return; }
+            }
+            tokio::time::sleep(hold_open).await;
+            let _ = stream.shutdown().await;
+        });
+        (url, task)
+    }
+
+    fn completion_sse(text: &str) -> String {
+        format!(
+            "data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{text}\"}}]}}],\"usage\":{{\"input_tokens\":10,\"output_tokens\":2}}}}}}\n\ndata: [DONE]\n\n"
+        )
+    }
+
+    fn assert_timeout_kind(err: &CoreError, expected_op: &str, expected_ms: u64) {
+        match err {
+            CoreError::Timeout { operation, timeout_ms } => {
+                assert_eq!(operation, expected_op);
+                assert_eq!(*timeout_ms, expected_ms);
+            }
+            other => panic!("expected CoreError::Timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_deadline_ends_at_first_nonempty_bytes_and_idle_resets() {
+        // Spec: UCOD-ACC-03, PROTO-API-05
+        let tail = completion_sse("ab");
+        let chunks = || vec![
+            (Duration::ZERO, "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"thi".to_string()),
+            (Duration::from_millis(90), "nk\"}\n\n".to_string()),
+            (Duration::from_millis(100), ": heartbeat\n\n".to_string()),
+            (Duration::from_millis(100), "data: {\"type\":\"response.output_text.delta\",\"delta\":\"a\"}\n\n".to_string()),
+            (Duration::from_millis(100), "data: {\"type\":\"response.output_text.delta\",\"delta\":\"b\"}\n\n".to_string() + &tail),
+        ];
+        for use_complete in [false, true] {
+            // Total stream (~390 ms) outlives the 200 ms request timeout; every nonempty gap is < 500 ms idle.
+            let (url, server) = spawn_timed_server(Duration::ZERO, chunks(), Duration::from_millis(200)).await;
+            let (id, provider) = test_provider(Profile::Oauth, url).await;
+            let scope = Scope::new_root(Default::default());
+            let mut req = test_request(&id, "model");
+            req.timeout_ms = Some(200);
+            req.streaming_timeout_ms = Some(500);
+
+            if use_complete {
+                let response = tokio::time::timeout(Duration::from_secs(5), provider.complete(&scope, &req))
+                    .await.expect("complete resolves").expect("complete succeeds");
+                assert_eq!(response.message.content, "ab");
+            } else {
+                let mut stream = provider.stream(&scope, &req).await.unwrap();
+                let mut saw_thinking = false;
+                let mut text = String::new();
+                let mut completed = false;
+                while let Some(item) = tokio::time::timeout(Duration::from_secs(5), stream.next()).await.expect("event resolves") {
+                    match item.expect("valid stream item") {
+                        LlmStreamEvent::ThinkingDelta(delta) => { saw_thinking |= delta == "think"; }
+                        LlmStreamEvent::TextDelta(delta) => text.push_str(&delta),
+                        LlmStreamEvent::Completed(response) => { completed = true; assert_eq!(response.message.content, "ab"); }
+                    }
+                }
+                assert!(saw_thinking && completed);
+                assert_eq!(text, "ab");
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_first_byte_stalls_fail_with_request_timeout_label() {
+        // Spec: UCOD-ACC-03
+        // Headers-only stall: a generous idle budget must not extend the 200 ms request deadline.
+        for use_complete in [false, true] {
+            let (url, server) = spawn_timed_server(Duration::ZERO, vec![], Duration::from_millis(1200)).await;
+            let (id, provider) = test_provider(Profile::Oauth, url).await;
+            let scope = Scope::new_root(Default::default());
+            let mut req = test_request(&id, "model");
+            req.timeout_ms = Some(200);
+            req.streaming_timeout_ms = Some(4_000);
+            if use_complete {
+                let err = tokio::time::timeout(Duration::from_secs(3), provider.complete(&scope, &req))
+                    .await.expect("complete resolves").expect_err("headers-only stall must time out");
+                assert_timeout_kind(&err, "OpenAI Codex request", 200);
+            } else {
+                let mut stream = provider.stream(&scope, &req).await.expect("headers arrive before deadline");
+                let item = tokio::time::timeout(Duration::from_secs(3), stream.next()).await.expect("stall resolves").expect("stream error item");
+                assert_timeout_kind(&item.expect_err("expected timeout"), "OpenAI Codex request", 200);
+                assert!(stream.next().await.is_none());
+            }
+            server.abort();
+        }
+
+        // Header delay itself beyond timeout_ms fails before a stream is returned.
+        let (url, server) = spawn_timed_server(Duration::from_millis(800), vec![(Duration::ZERO, completed_sse("late", 0))], Duration::ZERO).await;
+        let (id, provider) = test_provider(Profile::Oauth, url).await;
+        let scope = Scope::new_root(Default::default());
+        let mut req = test_request(&id, "model");
+        req.timeout_ms = Some(200);
+        let err = match provider.stream(&scope, &req).await {
+            Ok(_) => panic!("header stall must fail stream open"),
+            Err(err) => err,
+        };
+        assert_timeout_kind(&err, "OpenAI Codex request", 200);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn post_first_byte_idle_stalls_use_idle_label_and_duration() {
+        // Spec: UCOD-ACC-03
+        let first_delta = || "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n".to_string();
+        for (idle, timeout_ms, expected_ms) in [(Some(200), Some(3_000), 200), (None, Some(250), 250)] {
+            for use_complete in [false, true] {
+                let (url, server) = spawn_timed_server(Duration::ZERO, vec![(Duration::ZERO, first_delta())], Duration::from_millis(1500)).await;
+                let (id, provider) = test_provider(Profile::Oauth, url).await;
+                let scope = Scope::new_root(Default::default());
+                let mut req = test_request(&id, "model");
+                req.timeout_ms = timeout_ms;
+                req.streaming_timeout_ms = idle;
+
+                if use_complete {
+                    let err = tokio::time::timeout(Duration::from_secs(3), provider.complete(&scope, &req))
+                        .await.expect("complete resolves").expect_err("idle stall must fail complete");
+                    assert_timeout_kind(&err, "OpenAI Codex stream idle", expected_ms);
+                } else {
+                    let mut stream = provider.stream(&scope, &req).await.unwrap();
+                    let first = tokio::time::timeout(Duration::from_secs(2), stream.next()).await.unwrap().unwrap().unwrap();
+                    assert_eq!(first, LlmStreamEvent::TextDelta("x".into()));
+                    let item = tokio::time::timeout(Duration::from_secs(3), stream.next()).await.expect("idle timeout resolves").expect("timeout item");
+                    assert_timeout_kind(&item.expect_err("expected idle timeout"), "OpenAI Codex stream idle", expected_ms);
+                    assert!(stream.next().await.is_none());
+                }
+                server.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_timeouts_disable_idle_and_request_deadlines_and_cancel_still_works() {
+        // Spec: UCOD-ACC-03, PROTO-API-05
+        let tail = completion_sse("x");
+        for use_complete in [false, true] {
+            // streaming_timeout_ms = 0 disables idle (400 ms gap), while timeout_ms = 120 only bounds first bytes.
+            let (url, server) = spawn_timed_server(Duration::ZERO, vec![
+                (Duration::ZERO, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n".to_string()),
+                (Duration::from_millis(400), tail.clone()),
+            ], Duration::ZERO).await;
+            let (id, provider) = test_provider(Profile::Oauth, url).await;
+            let scope = Scope::new_root(Default::default());
+            let mut req = test_request(&id, "model");
+            req.timeout_ms = Some(120);
+            req.streaming_timeout_ms = Some(0);
+            if use_complete {
+                assert!(provider.complete(&scope, &req).await.is_ok());
+            } else {
+                let mut stream = provider.stream(&scope, &req).await.unwrap();
+                let mut completed = false;
+                while let Some(item) = stream.next().await {
+                    if matches!(item.unwrap(), LlmStreamEvent::Completed(_)) { completed = true; }
+                }
+                assert!(completed);
+            }
+            server.abort();
+        }
+
+        // timeout_ms = Some(0) disables the request deadline for delayed headers.
+        let (url, server) = spawn_timed_server(Duration::from_millis(300), vec![(Duration::ZERO, completed_sse("ok", 0))], Duration::ZERO).await;
+        let (id, provider) = test_provider(Profile::Oauth, url).await;
+        let scope = Scope::new_root(Default::default());
+        let mut req = test_request(&id, "model");
+        req.timeout_ms = Some(0);
+        req.streaming_timeout_ms = Some(1_000);
+        assert!(provider.complete(&scope, &req).await.is_ok());
+        server.abort();
+
+        // Cancellation during a post-first-byte idle wait still returns CoreError::Cancelled.
+        let (url, server) = spawn_timed_server(Duration::ZERO, vec![(Duration::ZERO, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n".to_string())], Duration::from_millis(1_500)).await;
+        let (id, provider) = test_provider(Profile::Oauth, url).await;
+        let scope = Scope::new_root(Default::default());
+        let mut stream = provider.stream(&scope, &test_request(&id, "model")).await.unwrap();
+        assert!(stream.next().await.unwrap().is_ok());
+        scope.cancellation().cancel();
+        let item = tokio::time::timeout(Duration::from_secs(1), stream.next()).await.unwrap().unwrap();
+        assert!(matches!(item, Err(CoreError::Cancelled)));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn non_stream_model_read_failure_keeps_its_error_label() {
+        // Spec: UCOD-ACC-03 — model-listing body failures are not relabeled as inference timeouts.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/models", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let body = b"{\"models\":[";
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len() + 50);
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+        let (_, provider) = test_provider(Profile::Oauth, "http://127.0.0.1:1/unused".into()).await;
+        let provider = CodexProvider::new_with_endpoint(provider.id.clone(), provider.accounts.clone(), provider.client.clone(), provider.registration.clone(), Arc::new(|| true), url);
+        let scope = Scope::new_root(Default::default());
+        let err = provider.list_models(&scope).await.expect_err("truncated model list fails");
+        assert!(matches!(&err, CoreError::External { message, .. } if message == "Model list read failed"));
+        server.await.unwrap();
     }
 
 }
